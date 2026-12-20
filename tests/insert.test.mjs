@@ -321,7 +321,7 @@ test("Esc during the clear poll never pastes", async () => {
   const { deps, log } = setup({ screens: [draftScreen, draftScreen, draftScreen] });
   deps.aborted = () => log.some(([n]) => n === "terminal.send_key");
   const r = await insertRewrite(deps, job);
-  assert.match(r.message, /^Cancelled after the composer was cleared\./);
+  assert.match(r.message, /^Cancelled while clearing the composer; it may be partly cleared\./);
   assert.ok(!log.some(([n]) => n === "terminal.paste"));
 });
 
@@ -330,4 +330,27 @@ test("Esc after the paste still confirms and restores the clipboard", async () =
   deps.aborted = () => log.some(([n]) => n === "terminal.paste");
   assert.deepEqual(await insertRewrite(deps, job), { ok: true });
   assert.equal(state.clipboard, "old");
+});
+
+test("a partly cleared composer sharing a word with the draft is not cleared, ghost text is", async () => {
+  const draft = { text: "fix it now" };
+  const partly = setup({ screens: [claudeScreen("❯ fix it now"), claudeScreen("❯ fix now")] });
+  assert.equal((await insertRewrite(partly.deps, { ...job, draft })).ok, false);
+  assert.ok(!partly.log.some(([n]) => n === "terminal.paste"));
+  const d2 = { text: "fix the flaky login test" };
+  const shares = setup({ screens: [claudeScreen("❯ fix the flaky login test"), claudeScreen("❯ run the tests")] });
+  assert.equal((await insertRewrite(shares.deps, { ...job, draft: d2 })).ok, false);
+  const ghost = setup({ screens: [claudeScreen("❯ fix the flaky login test"), claudeScreen("❯ summarize recent commits"), claudeScreen("❯ summarize recent commits"), claudeScreen("❯ REWRITE")] });
+  assert.equal((await insertRewrite(ghost.deps, { ...job, draft: d2 })).ok, true);
+});
+
+test("the paste poll sees a collapsed paste while the footer says 'paste again to expand'", async () => {
+  const rule = "─".repeat(187);
+  const chip = {
+    code: 0,
+    stdout: JSON.stringify({ complete: true, how: "screen", text: ["output", rule, "❯ [Pasted text #1 +7 lines]", rule,
+      "  Sonnet 5.5 v2.1.353 ~/vscode/dotfiles main 5h:17% 7d:70% $0.00 3m28s", "  paste again to expand"].join("\n") }),
+  };
+  const { deps } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip] });
+  assert.equal((await insertRewrite(deps, { ...job, prompt: "line one\nline two" })).ok, true);
 });

@@ -7,7 +7,7 @@
 
 const DRAWN_RULE = /^\s*─{4,}\s*$/;
 const NAMED_RULE = /^\s*─{4,}\s+\S[^─]*\s─\s*$/;
-const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|\? for shortcuts|← (?:for agents|\d+ agents))/i;
+const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|paste again to expand|\? for shortcuts|← (?:for agents|\d+ agents))/i;
 const CODEX_FOOTER = /(?:\? for shortcuts|← for agents|tab to queue message|context \d+% used|\d+% context left)/i;
 const CODEX_MODEL_LINE = /^\s*(?:gpt-[\w.-]+|codex[\w.-]*|o[134](?:-[\w.-]+)?)\b.*\s·\s/i;
 const CLAUDE_PROMPT_RULE = /^\s*❯(?:\s+|$)/;
@@ -177,17 +177,14 @@ const SECRET_PATTERNS = [
     ),
     group: [2, 3, 4, 5],
     minLen: 4,
-    // "secret:\n  password: x": a value ending in ":" is the next key, not a value.
     nested: true,
   },
 ];
 
-// "secret:\n  password: x": a value after a line break that is itself a key (a
-// bare word ending in ":", or a quoted word followed by ":") is not the value.
-// On one line, "password=\"x:\"" and "token: abc:" are values.
-function isNestedKey(m, text, start, secret) {
-  const sep = /[:=](\s*)["']?$/.exec(m[0].slice(0, m[0].length - secret.length))?.[1] ?? "";
-  if (!sep.includes("\n")) return false;
+// A value that is itself a key (a bare word ending in ":", or a quoted word
+// followed by ":") may be the key of a nested value: "secret:\n  password: x",
+// which reaches here flattened as "secret: password: x". Both readings are kept.
+function looksLikeKey(m, text, start, secret) {
   const g = [2, 3, 4, 5].find((n) => typeof m[n] === "string");
   if (g === 5) return secret.endsWith(":");
   return (g === 2 || g === 3) && text[start + secret.length + 1] === ":";
@@ -209,12 +206,10 @@ export function findSecrets(text) {
       const secret = p.group === -1 ? m[0] : [].concat(p.group).map((g) => m[g]).find((v) => typeof v === "string");
       if (typeof secret !== "string" || secret.length === 0 || secret.length < (p.minLen ?? 0)) continue;
       const start = m.index + m[0].length - secret.length;
-      if (p.nested && isNestedKey(m, text, start, secret)) {
-        // Rescan from the key, one character back so the match's own prefix group fits.
-        re.lastIndex = start - 1;
-        continue;
-      }
       found.push({ start, end: start + secret.length });
+      // Redacted as a value AND rescanned from the key, one character back so the
+      // match's own prefix group fits.
+      if (p.nested && looksLikeKey(m, text, start, secret)) re.lastIndex = start - 1;
     }
   }
   found.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -242,7 +237,13 @@ export function wrapsSecret(draft) {
     at += row.length;
   }
   const covered = new Array(sent.length).fill(false);
-  for (const m of findSecrets(sent)) covered.fill(true, m.start, m.end);
+  const sentSecrets = findSecrets(sent);
+  for (const m of sentSecrets) covered.fill(true, m.start, m.end);
+  // A row-boundary space inside a secret would be restored into it.
+  for (let r = 1; r < rows.length; r++) {
+    const space = starts[r] + r - 1;
+    if (sentSecrets.some((m) => m.start < space && space < m.end)) return true;
+  }
   const candidates = [...findSecrets(joined)];
   for (let r = 1; r < rows.length; r++) {
     const b = starts[r];
@@ -592,7 +593,7 @@ export function staleTempDirsCommand(parent, uid, timeoutMs) {
     command: "find",
     args: [
       parent, "-maxdepth", "1", "-type", "d",
-      "-name", "prompt-improver.??????????",
+      "-name", "prompt-improver." + "[A-Za-z0-9]".repeat(10),
       "-user", uid, "-mmin", `+${minutes}`, "-exec", "rm", "-rf", "--", "{}", "+",
     ],
   };
@@ -610,11 +611,22 @@ export function resolveOpencodeBin(setting, whichResult) {
   return setting;
 }
 
-// The first non-empty stderr line, for the error message: cleaned, capped.
+// An opencode setting that is a command name or path: no "=" (it would become an
+// env assignment) and no whitespace.
+export const validOpencodeSetting = (v) => typeof v === "string" && /^[^=\s]+$/.test(v);
+
+// The first non-empty stderr line, for the error message: cleaned, secrets
+// replaced, capped.
 export function stderrNote(stderr) {
   if (typeof stderr !== "string") return "";
-  const line = sanitize(stderr).split("\n").find((l) => l.trim() !== "") ?? "";
-  return line.trim().slice(0, 200);
+  const line = (sanitize(stderr).split("\n").find((l) => l.trim() !== "") ?? "").trim();
+  let out = "";
+  let at = 0;
+  for (const m of findSecrets(line)) {
+    out += line.slice(at, m.start) + "[redacted]";
+    at = m.end;
+  }
+  return (out + line.slice(at)).slice(0, 200);
 }
 
 // opencode runs with a private config (XDG_CONFIG_HOME) and a private, throwaway

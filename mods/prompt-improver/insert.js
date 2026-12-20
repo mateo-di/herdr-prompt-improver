@@ -15,14 +15,19 @@ const norm = (s) => String(s).replace(/\s+/g, " ").trim();
 
 const strip = (s) => String(s).replace(/\s+/g, "");
 
-// Cleared: before the clear the composer held exactly the draft, so any real
-// leftover is a contiguous piece of it. Text that is not a piece of the draft is
-// a ghost suggestion or a placeholder, which the composer shows when empty.
+const WORD = /[\p{L}\p{N}_]{3,}/gu;
+const words = (t) => new Set(String(t).toLowerCase().match(WORD) ?? []);
+
+// Cleared: a placeholder counts unless the draft holds it verbatim. Other text
+// left in the composer is a leftover of the draft when it is a piece of it or
+// shares a word with it; text that shares neither is ghost text.
 function isCleared(composer, draftText) {
   if (!composer) return false;
   if (composer.empty && composer.placeholder === undefined) return true;
-  const left = strip(composer.placeholder ?? composer.text);
-  return !strip(draftText).includes(left);
+  if (composer.placeholder !== undefined) return !strip(draftText).includes(strip(composer.placeholder));
+  if (strip(draftText).includes(strip(composer.text))) return false;
+  const mine = words(draftText);
+  return ![...words(composer.text)].some((w) => mine.has(w));
 }
 
 // deps: { run(name, args), focused(), readScreen(terminal), readClipboard(),
@@ -75,7 +80,7 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
     let cleared = null;
     for (let i = 0; i < CLEAR_TRIES; i++) {
       await sleep(POLL_MS);
-      if (aborted()) return abandon("Cancelled after the composer was cleared.");
+      if (aborted()) return abandon("Cancelled while clearing the composer; it may be partly cleared.");
       cleared = await composer();
       if (isCleared(cleared, original)) break;
     }

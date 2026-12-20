@@ -14,7 +14,7 @@ import {
 import {
   agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
   parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
-  staleTempDirsCommand, stripOneNewline, opencodeCommand, resolveOpencodeBin, stderrNote,
+  staleTempDirsCommand, stripOneNewline, opencodeCommand, resolveOpencodeBin, stderrNote, validOpencodeSetting,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
@@ -47,7 +47,7 @@ async function loadSettings(dir) {
     const manifest = JSON.parse((await readTextFile(`${dir}/mod.json`)) ?? "{}");
     const s = manifest?.settings ?? {};
     if (typeof s.model === "string" && s.model.trim()) out.model = s.model.trim();
-    if (typeof s.opencode === "string" && s.opencode.trim()) out.opencode = s.opencode.trim();
+    if (validOpencodeSetting(s.opencode?.trim?.())) out.opencode = s.opencode.trim();
     for (const k of ["vertex_project", "vertex_location"]) {
       if (typeof s[k] === "string") out[k] = s[k].trim();
     }

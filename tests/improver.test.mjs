@@ -26,6 +26,7 @@ import {
   stripOneNewline,
   resolveOpencodeBin,
   stderrNote,
+  validOpencodeSetting,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -700,7 +701,7 @@ test("rewriteWarnings counts only the secrets in the draft", () => {
 });
 
 test("staleTempDirsCommand builds the find argv", () => {
-  const argv = (ms) => ["/tmp", "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????????", "-user", "1000", "-mmin", ms, "-exec", "rm", "-rf", "--", "{}", "+"];
+  const argv = (ms) => ["/tmp", "-maxdepth", "1", "-type", "d", "-name", "prompt-improver." + "[A-Za-z0-9]".repeat(10), "-user", "1000", "-mmin", ms, "-exec", "rm", "-rf", "--", "{}", "+"];
   assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 45000), { command: "find", args: argv("+2") });
   assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 300000), { command: "find", args: argv("+6") });
 });
@@ -742,16 +743,6 @@ test("stripOneNewline removes exactly one trailing newline", () => {
   assert.equal(stripOneNewline("/r"), "/r");
 });
 
-test("only a newline-separated key-like value is skipped as a nested key", () => {
-  const cases = [
-    ['password="' + W + ':"', 'password="[[SECRET_1]]"'],
-    ["token: abc123:", "token: [[SECRET_1]]"],
-    ["secret:\n  password: " + W, "secret:\n  password: [[SECRET_1]]"],
-    ['secret:\n  "password": ' + W, 'secret:\n  "password": [[SECRET_1]]'],
-  ];
-  for (const [input, expected] of cases) assert.equal(createRedactor().redact(input), expected, input);
-});
-
 test("wrapsSecret covers word-joined row starts and split prefixes", () => {
   const tok = "ghp_" + "a".repeat(36);
   const rows = (...r) => ({ parts: r });
@@ -762,7 +753,7 @@ test("wrapsSecret covers word-joined row starts and split prefixes", () => {
   assert.ok(wrapsSecret(rows("--pass", "word hunter22")));
   assert.ok(!wrapsSecret(rows("key", "use " + tok + " now")));
   assert.ok(!wrapsSecret(rows("key:", tok)));
-  assert.ok(!wrapsSecret(rows('password="two', "words and")));
+  assert.ok(wrapsSecret(rows('password="two', "words and")));
 });
 
 test("chips need a number and do not flag markdown links", () => {
@@ -794,4 +785,52 @@ test("stderrNote is the first non-empty line, cleaned and capped", () => {
   assert.equal(stderrNote("\x1b[31mred\x1b[0m\nx"), "red");
   assert.equal(stderrNote("a".repeat(300)).length, 200);
   assert.equal(stderrNote(undefined), "");
+});
+
+test("a value that looks like a key is redacted and the inner key is scanned too", () => {
+  const cases = [
+    ["secret: password: " + W, "secret: password: [[SECRET_1]]"],
+    ["secret:\n  password: " + W, "secret:\n  password: [[SECRET_1]]"],
+    ['secret:\n  "password": ' + W, 'secret:\n  "password": [[SECRET_1]]'],
+  ];
+  for (const [input] of cases) {
+    assert.ok(!createRedactor().redact(input).includes(W), input);
+  }
+  assert.equal(createRedactor().redact('password="' + W + ':"'), 'password="[[SECRET_1]]"');
+  assert.equal(createRedactor().redact("token: abc123:"), "token: [[SECRET_1]]");
+});
+
+test("wrapsSecret refuses a row-boundary space inside a quoted secret", () => {
+  assert.ok(wrapsSecret({ parts: ['password="exam', 'plepass"'] }));
+});
+
+test("the sweep name matches only the 10-character mktemp suffix", () => {
+  const { args } = staleTempDirsCommand("/tmp", "1000", 45000);
+  const glob = args[args.indexOf("-name") + 1];
+  const re = new RegExp("^" + glob.replace(/\./g, "\\.") + "$");
+  assert.ok(re.test("prompt-improver.aB3dE9xYz1"));
+  for (const n of ["prompt-improver.backup-old", "prompt-improver.2026-12-20", "prompt-improver.backup"]) assert.ok(!re.test(n), n);
+});
+
+test("stderrNote replaces secrets in the line", () => {
+  const tok = "ghp_" + "a".repeat(36);
+  const note = stderrNote("error: bad token " + tok + " here");
+  assert.ok(!note.includes(tok));
+  assert.match(note, /\[redacted\]/);
+});
+
+test("validOpencodeSetting rejects = and whitespace", () => {
+  assert.ok(validOpencodeSetting("opencode"));
+  assert.ok(validOpencodeSetting("/opt/bin/opencode"));
+  for (const bad of ["FOO=bar", "open code", "", " ", null, 5]) assert.ok(!validOpencodeSetting(bad), String(bad));
+});
+
+test("a Claude footer showing 'paste again to expand' still reads the composer", () => {
+  const rule = "─".repeat(187);
+  const text = ["output", rule, "❯ [Pasted text #1 +7 lines]", rule,
+    "  Sonnet 5.5 v2.1.353 ~/vscode/dotfiles main 5h:17% 7d:70% $0.00 3m28s",
+    "  paste again to expand"].join("\n");
+  const c = readComposer("claude", { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text }) });
+  assert.equal(c.text, "[Pasted text #1 +7 lines]");
+  assert.equal(c.chips, true);
 });
