@@ -819,10 +819,11 @@ test("stderrNote replaces secrets in the line", () => {
   assert.match(note, /\[redacted\]/);
 });
 
-test("validOpencodeSetting rejects = and whitespace", () => {
+test("validOpencodeSetting rejects = and empty values, allows spaces in a path", () => {
   assert.ok(validOpencodeSetting("opencode"));
   assert.ok(validOpencodeSetting("/opt/bin/opencode"));
-  for (const bad of ["FOO=bar", "open code", "", " ", null, 5]) assert.ok(!validOpencodeSetting(bad), String(bad));
+  assert.ok(validOpencodeSetting("/opt/my tools/opencode"));
+  for (const bad of ["FOO=bar", "", " ", null, 5]) assert.ok(!validOpencodeSetting(bad), String(bad));
 });
 
 test("a Claude footer showing 'paste again to expand' still reads the composer", () => {
@@ -833,4 +834,34 @@ test("a Claude footer showing 'paste again to expand' still reads the composer",
   const c = readComposer("claude", { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text }) });
   assert.equal(c.text, "[Pasted text #1 +7 lines]");
   assert.equal(c.chips, true);
+});
+
+test("chained keys and a space before the separator are redacted", () => {
+  for (const input of [
+    'secret: password: token="' + W + '"',
+    "password : " + W,
+    "a: b: c: password: " + W,
+  ]) {
+    assert.ok(!createRedactor().redact(input).includes(W), input);
+  }
+});
+
+test("redaction of adversarial 8 KB inputs finishes quickly", () => {
+  for (const unit of ["password=", 'password="', "secret: ", "a: b: ", "token='"]) {
+    const input = unit.repeat(Math.ceil(8192 / unit.length));
+    const t0 = Date.now();
+    createRedactor().redact(input);
+    assert.ok(Date.now() - t0 < 200, unit);
+  }
+});
+
+test("wrapsSecret refuses a boundary space at the start of a quoted secret", () => {
+  assert.ok(wrapsSecret({ parts: ['password="', 'examplepass"'] }));
+});
+
+test("'paste again to expand' only counts as a whole footer row", () => {
+  const rule = "─".repeat(40);
+  const read = (footer) => readComposer("claude", { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text: ["out", rule, "❯ hello", rule, ...footer].join("\n") }) });
+  assert.equal(read(["  Here is why it says paste again to expand."]), null);
+  assert.equal(read(["  Sonnet 5.5", "  paste again to expand"]).text, "hello");
 });

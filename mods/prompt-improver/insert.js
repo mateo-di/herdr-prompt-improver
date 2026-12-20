@@ -2,7 +2,7 @@
 // sequence can be tested with fakes. It never sends Enter, and it never pastes
 // into anything that is not that agent's composer.
 
-import { clearKeys, pasteChips } from "./improver.js";
+import { clearKeys, hasPasteChip, pasteChips } from "./improver.js";
 
 const FOCUS_MS = 80;
 const POLL_MS = 100;
@@ -25,7 +25,7 @@ function isCleared(composer, draftText) {
   if (!composer) return false;
   if (composer.empty && composer.placeholder === undefined) return true;
   if (composer.placeholder !== undefined) return !strip(draftText).includes(strip(composer.placeholder));
-  if (strip(draftText).includes(strip(composer.text))) return false;
+  if (hasPasteChip(composer.text) || strip(draftText).includes(strip(composer.text))) return false;
   const mine = words(draftText);
   return ![...words(composer.text)].some((w) => mine.has(w));
 }

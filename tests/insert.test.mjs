@@ -354,3 +354,9 @@ test("the paste poll sees a collapsed paste while the footer says 'paste again t
   const { deps } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip] });
   assert.equal((await insertRewrite(deps, { ...job, prompt: "line one\nline two" })).ok, true);
 });
+
+test("a leftover paste chip is never ghost text", async () => {
+  const chip = setup({ screens: [draftScreen, claudeScreen("❯ [Pasted text #1 +7 lines]")] });
+  assert.equal((await insertRewrite(chip.deps, job)).ok, false);
+  assert.ok(!chip.log.some(([n]) => n === "terminal.paste"));
+});

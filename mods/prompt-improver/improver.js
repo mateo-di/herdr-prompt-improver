@@ -7,7 +7,9 @@
 
 const DRAWN_RULE = /^\s*─{4,}\s*$/;
 const NAMED_RULE = /^\s*─{4,}\s+\S[^─]*\s─\s*$/;
-const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|paste again to expand|\? for shortcuts|← (?:for agents|\d+ agents))/i;
+const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|\? for shortcuts|← (?:for agents|\d+ agents))/i;
+// Shown in place of the mode line for a few seconds after a collapsed paste; a whole row only.
+const CLAUDE_PASTE_FOOTER = /^\s*paste again to expand\s*$/i;
 const CODEX_FOOTER = /(?:\? for shortcuts|← for agents|tab to queue message|context \d+% used|\d+% context left)/i;
 const CODEX_MODEL_LINE = /^\s*(?:gpt-[\w.-]+|codex[\w.-]*|o[134](?:-[\w.-]+)?)\b.*\s·\s/i;
 const CLAUDE_PROMPT_RULE = /^\s*❯(?:\s+|$)/;
@@ -43,7 +45,7 @@ function composerParts(lines, marker) {
 function claudeComposer(lines) {
   const close = lines.findLastIndex((line) => DRAWN_RULE.test(line));
   if (close < 0 || close < lines.length - 7) return null;
-  if (!lines.slice(close + 1).some((line) => CLAUDE_FOOTER.test(line))) return null;
+  if (!lines.slice(close + 1).some((line) => CLAUDE_FOOTER.test(line) || CLAUDE_PASTE_FOOTER.test(line))) return null;
   const open = lines
     .slice(0, close)
     .findLastIndex((line) => DRAWN_RULE.test(line) || NAMED_RULE.test(line));
@@ -181,15 +183,6 @@ const SECRET_PATTERNS = [
   },
 ];
 
-// A value that is itself a key (a bare word ending in ":", or a quoted word
-// followed by ":") may be the key of a nested value: "secret:\n  password: x",
-// which reaches here flattened as "secret: password: x". Both readings are kept.
-function looksLikeKey(m, text, start, secret) {
-  const g = [2, 3, 4, 5].find((n) => typeof m[n] === "string");
-  if (g === 5) return secret.endsWith(":");
-  return (g === 2 || g === 3) && text[start + secret.length + 1] === ":";
-}
-
 // The secrets in a text as merged spans { start, end, secret }: overlapping
 // matches become one span (their union), so no part of a secret is left behind.
 export function findSecrets(text) {
@@ -207,9 +200,11 @@ export function findSecrets(text) {
       if (typeof secret !== "string" || secret.length === 0 || secret.length < (p.minLen ?? 0)) continue;
       const start = m.index + m[0].length - secret.length;
       found.push({ start, end: start + secret.length });
-      // Redacted as a value AND rescanned from the key, one character back so the
-      // match's own prefix group fits.
-      if (p.nested && looksLikeKey(m, text, start, secret)) re.lastIndex = start - 1;
+      // Redacted as a value AND scanned again from its own start (one character
+      // back so the prefix group fits), as a value may be the next key of a chain
+      // such as "secret: password: x". The start is past the match's keyword, so
+      // the scan always advances.
+      if (p.nested) re.lastIndex = start - 1;
     }
   }
   found.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -242,7 +237,7 @@ export function wrapsSecret(draft) {
   // A row-boundary space inside a secret would be restored into it.
   for (let r = 1; r < rows.length; r++) {
     const space = starts[r] + r - 1;
-    if (sentSecrets.some((m) => m.start < space && space < m.end)) return true;
+    if (sentSecrets.some((m) => m.start <= space && space < m.end)) return true;
   }
   const candidates = [...findSecrets(joined)];
   for (let r = 1; r < rows.length; r++) {
@@ -611,9 +606,9 @@ export function resolveOpencodeBin(setting, whichResult) {
   return setting;
 }
 
-// An opencode setting that is a command name or path: no "=" (it would become an
-// env assignment) and no whitespace.
-export const validOpencodeSetting = (v) => typeof v === "string" && /^[^=\s]+$/.test(v);
+// An opencode setting that is a command name or path: not empty, and no "=" (it
+// would become an env assignment). Spaces are fine: it is one argv item.
+export const validOpencodeSetting = (v) => typeof v === "string" && v.trim() !== "" && !v.includes("=");
 
 // The first non-empty stderr line, for the error message: cleaned, secrets
 // replaced, capped.
