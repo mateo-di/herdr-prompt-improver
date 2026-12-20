@@ -20,6 +20,9 @@ import {
   unknownPlaceholders,
   rewriteWarnings,
   isPrivateTempDir,
+  removableTempDir,
+  staleTempDirsCommand,
+  pasteChips,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -346,12 +349,12 @@ test("missingPlaceholders reports secret placeholders missing from the output", 
 // clearKeys
 // ---------------------------------------------------------------------------
 
-test("clearKeys returns ctrl-e, ctrl-u, backspace repeated lines+1 times", () => {
-  assert.deepEqual(clearKeys("claude", 1), ["ctrl-e", "ctrl-u", "backspace", "ctrl-e", "ctrl-u", "backspace"]);
-  assert.deepEqual(clearKeys("codex", 0), ["ctrl-e", "ctrl-u", "backspace"]);
+test("clearKeys returns ctrl-e, ctrl-u, backspace, delete repeated rows+1 times", () => {
+  assert.deepEqual(clearKeys("claude", 1), ["ctrl-e", "ctrl-u", "backspace", "delete", "ctrl-e", "ctrl-u", "backspace", "delete"]);
+  assert.deepEqual(clearKeys("codex", 0), ["ctrl-e", "ctrl-u", "backspace", "delete"]);
   for (const keys of [clearKeys("claude", 0), clearKeys("codex", 2)]) {
     for (const key of keys) {
-      assert.ok(!["enter", "escape", "ctrl-c", "ctrl-d"].includes(key));
+      assert.ok(!["enter", "escape", "ctrl-c", "ctrl-d", "up", "down"].includes(key));
     }
   }
 });
@@ -563,7 +566,7 @@ test("rewriteWarnings work on redacted texts and list what the rewrite added", (
   const redactor = createRedactor();
   const draft = redactor.redact("conectate a postgres://user:hunter2hunter@db/x y mirá src/a.ts");
   const warnings = rewriteWarnings({
-    redactedDraft: draft, redactedAgents: "run npm test", prompt: "Look at src/new.ts and run npm test --force", secrets: redactor.count(),
+    redactedDraft: draft, redactedAgents: "run npm test", prompt: "Look at src/new.ts and run npm test --force",
   });
   const all = warnings.join("\n");
   assert.ok(!all.includes("hunter2hunter"));
@@ -622,4 +625,88 @@ test("wrapsSecret spots a token wrapped across screen rows", () => {
   assert.ok(wrapsSecret(wrapped));
   assert.ok(!wrapsSecret(extractDraft("claude", claude("❯ plain words", "  on two rows"))));
   assert.ok(!wrapsSecret(extractDraft("claude", claude("❯ key " + SK_KEY))));
+});
+
+// ---------------------------------------------------------------------------
+// Round 3
+// ---------------------------------------------------------------------------
+
+const W = "example" + "pass";
+
+test("redactor takes a value after a newline, an unterminated quote and escaped quotes", () => {
+  const cases = [
+    ["password:\n  " + W, "password:\n  [[SECRET_1]]"],
+    ['password="' + W, 'password="[[SECRET_1]]'],
+    ['password="' + W + " and more", 'password="[[SECRET_1]] and more'],
+    ['token="abc\\"def" tail', 'token="[[SECRET_1]]" tail'],
+    ['run --password "two words" now', 'run --password "[[SECRET_1]]" now'],
+    ["run --token 'a b c d' now", "run --token '[[SECRET_1]]' now"],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(createRedactor().redact(input), expected, input);
+  }
+  const redactor = createRedactor();
+  redactor.redact('token="abc\\"def"');
+  assert.deepEqual(redactor.placeholders().length, 1);
+  assert.equal(redactor.restore("[[SECRET_1]]"), 'abc\\"def');
+});
+
+test("a cut-off AGENTS.md value is still redacted", () => {
+  const { redactedAgents } = prepareMessage(createRedactor(), { repo: "r", agentsMd: "x\npassword=" + W.slice(0, 6), draft: "hi" });
+  assert.ok(!redactedAgents.includes(W.slice(0, 6)));
+});
+
+test("readAgentsMd uses the exact realpath, trailing spaces included", async () => {
+  const seen = [];
+  const exec = async (cmd, args) => {
+    seen.push([cmd, args.at(-1)]);
+    if (cmd === "realpath") return { code: 0, stdout: args.at(-1) === "/r" ? "/r\n" : "/r/safe \n" };
+    return { code: 0, stdout: "" };
+  };
+  const reads = [];
+  const out = await readAgentsMd({ exec, readTextFile: async (p) => (reads.push(p), "body") }, "/r");
+  assert.equal(out, "body");
+  assert.deepEqual(reads, ["/r/safe "]);
+  assert.deepEqual(seen.find(([c]) => c === "test"), ["test", "/r/safe "]);
+  const nl = async (cmd) => ({ code: 0, stdout: cmd === "realpath" ? "/r/a\nb\n" : "" });
+  assert.equal(await readAgentsMd({ exec: nl, readTextFile: async () => "x" }, "/r"), null);
+});
+
+test("wrapsSecret checks adjacent rows locally", () => {
+  const tok = "sk-" + "a".repeat(24);
+  const dup = extractDraft("claude", claude("❯ plain " + tok + " again " + "sk-" + "a".repeat(10), "  " + "a".repeat(14)));
+  assert.ok(wrapsSecret(dup));
+  const afterWord = extractDraft("claude", claude("❯ use the " + "sk-" + "b".repeat(10), "  " + "b".repeat(12)));
+  assert.ok(wrapsSecret(afterWord));
+  const plain = extractDraft("claude", claude("❯ key " + tok, "  (and more words)"));
+  assert.ok(!wrapsSecret(plain));
+});
+
+test("chips are found across a wrap and in Claude's truncated form", () => {
+  const wrapped = extractDraft("codex", codex("› see [Past", "  ed Content 2000 chars]"));
+  assert.equal(wrapped.chips, true);
+  assert.equal(extractDraft("claude", claude("❯ see [...Truncated text #1 +40 lines...]")).chips, true);
+  assert.deepEqual(pasteChips("a [Image #1] b [Pasted text #2 +3 lines]"), ["[Image #1]", "[Pasted text #2 +3 lines]"]);
+  assert.equal(extractDraft("claude", claude("❯ no chips here")).chips, false);
+});
+
+test("rewriteWarnings counts only the secrets in the draft", () => {
+  const warnings = rewriteWarnings({ redactedDraft: "a [[SECRET_1]]", redactedAgents: "[[SECRET_2]] [[SECRET_3]]", prompt: "a [[SECRET_1]]" });
+  assert.ok(warnings.some((w) => w.startsWith("1 secret(s)")));
+  assert.ok(!rewriteWarnings({ redactedDraft: "plain", redactedAgents: "[[SECRET_1]]", prompt: "plain" }).some((w) => /secret\(s\)/.test(w)));
+});
+
+test("staleTempDirsCommand builds the find argv", () => {
+  assert.deepEqual(staleTempDirsCommand("/tmp", "1000"), {
+    command: "find",
+    args: ["/tmp", "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????", "-user", "1000", "-mmin", "+2", "-exec", "rm", "-rf", "--", "{}", "+"],
+  });
+});
+
+test("removableTempDir accepts an absolute mktemp-named path", () => {
+  assert.ok(removableTempDir("/tmp/../x/prompt-improver.aB3dE9"));
+  assert.ok(!removableTempDir("prompt-improver.aB3dE9"));
+  assert.ok(!removableTempDir("/tmp/prompt-improver.aB3dE9\n"));
+  assert.ok(!removableTempDir("/tmp/other.aB3dE9"));
+  assert.ok(!removableTempDir(null));
 });

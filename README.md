@@ -34,6 +34,9 @@ In `mods/prompt-improver/mod.json`, under `settings`:
 - Enter re-reads the composer first and refuses if the draft changed.
 - The rewrite is never submitted, and your clipboard is restored after the paste.
 - Drafts with pasted-content or image chips, or with a secret wrapped across lines, are refused. Secrets are matched by pattern, so an unusual format can slip through; check the preview warnings.
+- A cancelled run's throwaway dir is cleaned up by the next run.
+- The paste goes to the focused terminal. The mod checks focus and the composer right before it, but the host's `terminal.paste` takes no target. A non-text clipboard (an image) is not preserved.
+- A failed insert leaves the rewrite on your clipboard, unless it holds secrets: then the old clipboard is put back.
 - Nothing (draft, `AGENTS.md`, rewrite) is logged or written to a file.
 
 The idea comes from indrazm/rephrase (idea only, no code).

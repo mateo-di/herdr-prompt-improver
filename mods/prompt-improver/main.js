@@ -13,7 +13,8 @@ import {
 } from "herdr";
 import {
   agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
-  parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, opencodeCommand,
+  parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
+  staleTempDirsCommand, opencodeCommand,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
@@ -60,7 +61,14 @@ const baseName = (p) => (p ?? "").split("/").filter(Boolean).pop() ?? "";
 // A terminal id with a machine prefix ("ax42/t1") is remote.
 const isRemote = (terminal, ...info) => terminal.includes("/") || info.some((i) => Boolean(i?.machine));
 
-const readScreen = (terminal) => hc(["read", terminal, "--json", "--lines", "0"]);
+// `hc read` has no timeout of its own: a hung read must not hang the overlay.
+const READ_MS = 2000;
+const STUCK_MS = 6000;
+const readScreen = (cx, terminal) =>
+  Promise.race([
+    hc(["read", terminal, "--json", "--lines", "0"]).catch(() => null),
+    cx.sleep(READ_MS).then(() => null),
+  ]);
 
 export default class PromptImprover extends View {
   init(_props, cx) {
@@ -104,7 +112,7 @@ export default class PromptImprover extends View {
     const kind = agentKind(agent?.app) ?? agentKind(agent?.program?.key);
     if (!kind) return this.fail(cx, "The focused terminal is not running Claude Code or Codex.");
 
-    const screen = await readScreen(terminal).catch(() => null);
+    const screen = await readScreen(cx, terminal);
     if (this.closed) return;
     const draft = extractDraft(kind, screen);
     if (!draft) return this.fail(cx, "No draft found in the composer.");
@@ -157,11 +165,20 @@ export default class PromptImprover extends View {
       redactedDraft: prepared.redactedDraft,
       redactedAgents: prepared.redactedAgents,
       prompt: parsed.prompt,
-      secrets: redactor.count(),
     });
     this.result = { ...parsed, warnings };
     this.phase = "preview";
     cx.notify();
+  }
+
+  // Dirs from earlier runs that were closed before they could clean up.
+  async removeStaleDirs(tmp) {
+    try {
+      const uid = (await exec("id", ["-u"], { timeout: 5000 })).stdout.trim();
+      if (!/^\d+$/.test(uid)) return;
+      const { command, args } = staleTempDirsCommand(tmp.slice(0, tmp.lastIndexOf("/")) || "/", uid);
+      await exec(command, args, { timeout: 10000 });
+    } catch {}
   }
 
   // One opencode run in a throwaway dir that is removed afterwards, whatever happens.
@@ -169,11 +186,14 @@ export default class PromptImprover extends View {
     let tmp = null;
     try {
       const made = await exec("mktemp", ["-d", "-t", "prompt-improver.XXXXXX"], { timeout: 5000 });
-      tmp = made.code === 0 ? made.stdout.trim() : null;
-      if (!isPrivateTempDir(tmp)) {
-        tmp = null;
-        return { error: "Could not create a private temp dir." };
+      // mktemp prints the path and one newline; anything else belongs to the name.
+      const path = made.code === 0 ? made.stdout.replace(/\n$/, "") : "";
+      if (!isPrivateTempDir(path)) {
+        if (removableTempDir(path)) await exec("rm", ["-rf", "--", path], { timeout: 5000 }).catch(() => {});
+        return { error: `Could not create a private temp dir${path && !removableTempDir(path) ? "; an unexpected path was left in place" : ""}.` };
       }
+      tmp = path;
+      await this.removeStaleDirs(tmp);
       const { command, args } = opencodeCommand({
         rewriterDir: `${dir}/rewriter`,
         dataDir: tmp,
@@ -205,19 +225,21 @@ export default class PromptImprover extends View {
     this.phase = "inserting";
     this.message = "Inserting…";
     cx.notify();
+    this.insertStarted = Date.now();
+    const prompt = this.redactor.restore(this.result.prompt, this.redactedDraft);
     let outcome;
     try {
       outcome = await insertRewrite(
         {
           run,
           focused,
-          readScreen,
+          readScreen: (t) => readScreen(cx, t),
           readClipboard: () => cx.read_from_clipboard(),
           writeClipboard: (text) => cx.write_to_clipboard(text),
           sleep: (ms) => cx.sleep(ms),
           extract: readComposer,
         },
-        { terminal, kind, draft, prompt: this.redactor.restore(this.result.prompt, this.redactedDraft) },
+        { terminal, kind, draft, prompt, hasSecrets: prompt !== this.result.prompt },
       );
     } catch {
       outcome = { ok: false, message: "Inserting failed." };
@@ -239,19 +261,19 @@ export default class PromptImprover extends View {
       return v_flex().flex_1().min_h(0).gap(8)
         .child(v_flex().id("pi-prompt").flex_1().min_h(0).overflow_y_scrollbar().gap(2)
           .children(lines.map((l) => (l === "" ? div().h(8) : div().whitespace_normal().text_color(t.foreground).child(l)))))
-        // Capped so the notes can never push the rewrite out of view.
-        .child(v_flex().flex_none().max_h(96).overflow_hidden().gap(2).text_size(12)
-          .when(Boolean(this.result.changes), (el) => el.child(div().text_color(t.dim).child(this.result.changes)))
-          .children(this.result.warnings.map((w) => div().text_color(t.blocked).child(`! ${w}`))));
+        // Capped and scrollable so the notes never push the rewrite out of view.
+        .child(v_flex().id("pi-notes").flex_none().max_h(96).overflow_y_scrollbar().gap(2).text_size(12)
+          .children(this.result.warnings.map((w) => div().text_color(t.blocked).child(`! ${w}`)))
+          .when(Boolean(this.result.changes), (el) => el.child(div().text_color(t.dim).child(this.result.changes))));
     };
     const footer = phase === "preview" ? "Enter insert · Esc cancel" : "Esc close";
     return v_flex().id("prompt-improver").track_focus(this.handle).w_full().h_full().min_h(0).p(16).gap(10)
       .bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         const k = e.keystroke;
-        // Mid-insert the sequence must reach its clipboard handling: Esc waits.
+        // Mid-insert the sequence must reach its clipboard handling: Esc waits, unless it is stuck.
         if (k === "escape") {
-          if (this.phase !== "inserting") this.dismiss();
+          if (this.phase !== "inserting" || Date.now() - this.insertStarted > STUCK_MS) this.dismiss();
         }
         else if (k === "enter" && phase === "preview") cx.spawn((acx) => this.insert(acx));
         else return;

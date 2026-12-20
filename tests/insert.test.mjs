@@ -21,14 +21,16 @@ const emptyScreen = claudeScreen("❯ ");
 // Fakes: a script of screens returned per read, and a log of every host call.
 function setup({ screens, focus = { terminal: "t1", shown: null }, clipboard = "old", afterFocus } = {}) {
   const log = [];
-  const state = { clipboard, reads: 0 };
+  const state = { clipboard, reads: 0, events: [] };
   const deps = {
-    run: (name, args) => log.push([name, args]),
-    focused: () => (typeof focus === "function" ? focus(log) : focus),
-    readScreen: async () => screens[Math.min(state.reads++, screens.length - 1)],
+    run: (name, args) => (state.events.push(name), log.push([name, args])),
+    focused: () => (state.events.push("focused"), typeof focus === "function" ? focus(log) : focus),
+    readScreen: async () => (state.events.push("read"), screens[Math.min(state.reads++, screens.length - 1)]),
     readClipboard: () => state.clipboard,
     writeClipboard: (t) => {
+      if (state.throwOnWrite) throw new Error("clipboard busy");
       state.clipboard = t;
+      state.events.push("clip");
       log.push(["clip", t]);
     },
     sleep: async () => {},
@@ -57,16 +59,24 @@ test("a changed draft sends nothing", async () => {
   const { deps, log } = setup({ screens: [claudeScreen("❯ other text")] });
   const r = await insertRewrite(deps, job);
   assert.match(r.message, /draft changed/);
-  assert.deepEqual(log.filter(([n]) => n !== "pane.focus"), []);
+  assert.deepEqual(log, []);
 });
 
 test("a composer that is not cleared gets no paste and keeps the rewrite on the clipboard", async () => {
-  const { deps, log, state } = setup({ screens: [draftScreen, draftScreen] });
+  const { deps, log, state } = setup({ screens: [draftScreen] });
   const r = await insertRewrite(deps, job);
   assert.equal(r.ok, false);
-  assert.match(r.message, /clipboard/);
+  assert.match(r.message, /on your clipboard/);
   assert.equal(state.clipboard, "REWRITE");
   assert.ok(!log.some(([n]) => n === "terminal.paste"));
+});
+
+test("a leftover piece of the draft counts as not cleared, a suggestion does not", async () => {
+  const left = setup({ screens: [draftScreen, claudeScreen("❯ fix it")] });
+  assert.equal((await insertRewrite(left.deps, job)).ok, false);
+  assert.ok(!left.log.some(([n]) => n === "terminal.paste"));
+  const hint = setup({ screens: [draftScreen, claudeScreen("❯ add a regression test"), claudeScreen("❯ add a regression test"), claudeScreen("❯ REWRITE")] });
+  assert.equal((await insertRewrite(hint.deps, job)).ok, true);
 });
 
 test("an agent that is gone after the clear gets no paste", async () => {
@@ -88,6 +98,15 @@ test("focus lost after the clear gets no paste", async () => {
   assert.equal(state.clipboard, "REWRITE");
 });
 
+test("nothing awaits between the last focus check and the paste", async () => {
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+  assert.equal((await insertRewrite(deps, job)).ok, true);
+  const last = state.events.lastIndexOf("focused");
+  const paste = state.events.indexOf("terminal.paste");
+  assert.ok(paste > last);
+  assert.ok(!state.events.slice(last, paste).includes("read"));
+});
+
 test("a confirmed paste restores the old clipboard", async () => {
   const { deps, log, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
   const r = await insertRewrite(deps, job);
@@ -98,21 +117,37 @@ test("a confirmed paste restores the old clipboard", async () => {
 });
 
 test("an empty old clipboard comes back as an empty string", async () => {
-  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, claudeScreen("❯ REWRITE")], clipboard: null });
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")], clipboard: null });
   assert.equal((await insertRewrite(deps, job)).ok, true);
   assert.equal(state.clipboard, "");
 });
 
-test("a paste chip counts as a confirmed paste", async () => {
-  const { deps } = setup({ screens: [draftScreen, emptyScreen, claudeScreen("❯ [Pasted text #1 +40 lines]")] });
-  assert.equal((await insertRewrite(deps, job)).ok, true);
+test("a new paste chip confirms the paste, one that was already there does not", async () => {
+  const fresh = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ [Pasted text #1 +40 lines]")] });
+  assert.equal((await insertRewrite(fresh.deps, job)).ok, true);
+  const old = claudeScreen("❯ [Pasted text #1 +40 lines]");
+  const stale = setup({ screens: [draftScreen, old, old, old] });
+  assert.equal((await insertRewrite(stale.deps, job)).ok, false);
+});
+
+test("unrelated composer text does not confirm the paste", async () => {
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ something else entirely")] });
+  const r = await insertRewrite(deps, job);
+  assert.equal(r.ok, false);
+  assert.equal(state.clipboard, "REWRITE");
+});
+
+test("a long rewrite is confirmed by its first 40 normalized characters", async () => {
+  const long = "Investigate why the CI test job has been failing since yesterday with ECONNREFUSED";
+  const { deps } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ Investigate why the CI test job has been", "  failing since")] });
+  assert.equal((await insertRewrite(deps, { ...job, prompt: long })).ok, true);
 });
 
 test("a paste never seen keeps the rewrite on the clipboard", async () => {
   const { deps, state } = setup({ screens: [draftScreen, emptyScreen] });
   const r = await insertRewrite(deps, job);
   assert.equal(r.ok, false);
-  assert.match(r.message, /clipboard/);
+  assert.match(r.message, /on your clipboard/);
   assert.equal(state.clipboard, "REWRITE");
 });
 
@@ -128,12 +163,39 @@ test("an exception after the keys leaves the rewrite on the clipboard", async ()
   assert.equal(state.clipboard, "REWRITE");
 });
 
-test("it moves to the last row first and never sends enter", async () => {
-  const { deps, log } = setup({ screens: [draftScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+test("a failed clipboard write does not claim the rewrite is on the clipboard", async () => {
+  const { deps, state } = setup({ screens: [draftScreen] });
+  state.throwOnWrite = true;
+  const r = await insertRewrite(deps, job);
+  assert.equal(r.ok, false);
+  assert.ok(!/is on your clipboard/.test(r.message));
+  assert.match(r.message, /could not be copied/);
+});
+
+test("a rewrite with secrets is never left on the clipboard after a failure", async () => {
+  const secret = { ...job, prompt: "use SECRETVALUE", hasSecrets: true };
+  const notCleared = setup({ screens: [draftScreen] });
+  const a = await insertRewrite(notCleared.deps, secret);
+  assert.equal(a.ok, false);
+  assert.match(a.message, /holds secrets/);
+  assert.equal(notCleared.state.clipboard, "old");
+
+  const unseen = setup({ screens: [draftScreen, emptyScreen] });
+  const b = await insertRewrite(unseen.deps, secret);
+  assert.equal(b.ok, false);
+  assert.equal(unseen.state.clipboard, "old");
+  assert.ok(!unseen.log.filter(([n]) => n === "clip").slice(-1)[0][1].includes("SECRETVALUE"));
+
+  const empty = setup({ screens: [draftScreen, emptyScreen], clipboard: null });
+  await insertRewrite(empty.deps, secret);
+  assert.equal(empty.state.clipboard, "");
+});
+
+test("it never navigates by arrow keys and never sends enter", async () => {
+  const { deps, log } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
   await insertRewrite(deps, job);
   const keys = sentKeys(log);
-  assert.deepEqual(keys.slice(0, 2), ["down", "down"]);
-  assert.ok(keys.length > 2);
-  for (const k of keys) assert.ok(["down", "ctrl-e", "ctrl-u", "backspace"].includes(k), k);
+  assert.ok(keys.length > 0);
+  for (const k of keys) assert.ok(["ctrl-e", "ctrl-u", "backspace", "delete"].includes(k), k);
   for (const [, a] of log.filter(([n]) => n === "terminal.send_key")) assert.equal(a.terminal, "t1");
 });

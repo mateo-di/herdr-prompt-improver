@@ -69,7 +69,8 @@ const EMPTY_PLACEHOLDER = {
 };
 
 // Pasted text and images show as chips whose content is not on the screen.
-const PASTE_CHIP = /\[(?:Pasted text #\d+|Pasted Content|Image #\d+)[^\]]*\]/i;
+const PASTE_CHIP = /\[(?:\.\.\.)?(?:Pasted text #\d+|Truncated text #\d+|Pasted Content|Image #\d+)[^\]]*\]?/gi;
+export const pasteChips = (text) => String(text).match(PASTE_CHIP) ?? [];
 
 export function agentKind(app) {
   if (app === "claude" || app === "claude-code") return "claude";
@@ -107,7 +108,7 @@ export function readComposer(kind, result) {
     lines: c.parts.length,
     rows: all.slice(kept[c.promptAt].i, kept[c.endAt].i),
     parts: c.parts,
-    chips: PASTE_CHIP.test(text),
+    chips: pasteChips(text).length > 0 || pasteChips(c.parts.join("")).length > 0,
   };
 }
 
@@ -125,6 +126,14 @@ export function extractDraft(kind, result) {
 // secret always ends where the match ends, so its start follows from its length.
 const KEYWORD =
   "(?:password|passwd|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|credential)";
+// A value: a quoted one up to its closing quote (an escaped quote does not close
+// it), a quote that never closes up to the next whitespace, or a bare word.
+// Four groups; the secret always ends where the match ends.
+const valueOf = (bare) =>
+  `(?:"((?:[^"\\\\\\n]|\\\\.)*)(?=")|'((?:[^'\\\\\\n]|\\\\.)*)(?=')|["']([^\\s]+)|(${bare}))`;
+const VALUE = valueOf(`[^\\s"']+`);
+// After a flag, a word starting with a dash is the next flag, not the value.
+const FLAG_VALUE = valueOf(`[^\\s"'-][^\\s"']*`);
 const PEM_HEAD = "-----BEGIN\\s+(?:[A-Z0-9]+\\s+)*PRIVATE KEY-----";
 const PEM_END = "-----END\\s+(?:[A-Z0-9]+\\s+)*PRIVATE KEY-----";
 const SECRET_PATTERNS = [
@@ -145,15 +154,19 @@ const SECRET_PATTERNS = [
   { re: /\bAuthorization[ \t]*:[ \t]*(?:Basic|token|Bearer)[ \t]+([A-Za-z0-9+/=._~-]+)/i, group: 1, minLen: 4 },
   { re: /\b(?:AccountKey|SharedAccessSignature)=([^;\s"']+)/, group: 1, minLen: 4 },
   { re: /(?:^|[?&;\s])sig=([^&;\s"']+)/, group: 1, minLen: 4 },
-  { re: /--(?:password|token|secret)[ \t]+(?:["']?)([^\s"'-][^\s"']*)/i, group: 1, minLen: 4 },
+  {
+    re: new RegExp(`--(?:password|token|secret)[ \\t]+${FLAG_VALUE}`, "i"),
+    group: [1, 2, 3, 4],
+    minLen: 4,
+  },
   { re: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^@\s/]+)(?=@)/, group: 2 },
   {
     // NAME_PASSWORD=x, "clientSecret": "x y", export GITHUB_TOKEN=x
     re: new RegExp(
-      `(^|[^A-Za-z0-9_])[A-Za-z0-9_]*${KEYWORD}[A-Za-z0-9_]*["']?[ \\t]*[:=][ \\t]*(?:"([^"\\n]*)(?=")|'([^'\\n]*)(?=')|([^\\s"']+))`,
+      `(^|[^A-Za-z0-9_])[A-Za-z0-9_]*${KEYWORD}[A-Za-z0-9_]*["']?[ \\t]*[:=]\\s*${VALUE}`,
       "i",
     ),
-    group: [2, 3, 4],
+    group: [2, 3, 4, 5],
     minLen: 4,
   },
 ];
@@ -187,11 +200,18 @@ export function findSecrets(text) {
   return merged.map((m) => ({ ...m, secret: text.slice(m.start, m.end) }));
 }
 
-// True when a secret only shows once the draft's screen rows are joined without
-// a space, which is how a wrapped token reads: sending the spaced text would
-// leak its tail.
+// True when two adjacent screen rows, joined without a space as a wrapped line
+// reads, hold a secret that lies in neither row alone: sending the rows joined
+// by a space would leak its tail.
 export function wrapsSecret(draft) {
-  return findSecrets(draft.parts.join("")).some((m) => !draft.text.includes(m.secret));
+  const rows = draft.parts;
+  for (let i = 0; i + 1 < rows.length; i++) {
+    const cut = rows[i].length;
+    for (const m of findSecrets(rows[i] + rows[i + 1])) {
+      if (m.end > cut && m.start < cut) return true;
+    }
+  }
+  return false;
 }
 
 export function createRedactor() {
@@ -286,15 +306,20 @@ export function prepareMessage(redactor, { repo, agentsMd, draft }, { agentsMdCh
 // AGENTS.md, only when it resolves (through symlinks) to a regular file inside
 // the repo root, so a link cannot pull in a file from elsewhere.
 export async function readAgentsMd({ exec, readTextFile }, root) {
+  // realpath prints the path and one newline; any other whitespace belongs to the name.
+  const exact = (r) => {
+    if (r.code !== 0 || typeof r.stdout !== "string") return null;
+    const path = r.stdout.endsWith("\n") ? r.stdout.slice(0, -1) : r.stdout;
+    return path === "" || path.includes("\n") ? null : path;
+  };
   try {
     const [real, base] = await Promise.all([
       exec("realpath", ["-e", "--", `${root}/AGENTS.md`]),
       exec("realpath", ["-e", "--", root]),
     ]);
-    if (real.code !== 0 || base.code !== 0) return null;
-    const path = real.stdout.trim();
-    const top = base.stdout.trim();
-    if (!top || !path.startsWith(top === "/" ? "/" : `${top}/`)) return null;
+    const path = exact(real);
+    const top = exact(base);
+    if (!path || !top || !path.startsWith(top === "/" ? "/" : `${top}/`)) return null;
     if ((await exec("test", ["-f", path])).code !== 0) return null;
     return await readTextFile(path);
   } catch {
@@ -468,8 +493,9 @@ export function unknownPlaceholders(input, output) {
 
 // What to tell the person about a rewrite, from the redacted texts only so no
 // secret reaches the preview.
-export function rewriteWarnings({ redactedDraft, redactedAgents, prompt, secrets }) {
+export function rewriteWarnings({ redactedDraft, redactedAgents, prompt }) {
   const warnings = [];
+  const secrets = new Set(redactedDraft.match(/\[\[SECRET_\d+\]\]/g) ?? []).size;
   if (secrets > 0) warnings.push(`${secrets} secret(s) were hidden from the model and will be restored on insert.`);
   const unknown = unknownPlaceholders(redactedDraft, prompt);
   if (unknown.length) warnings.push(`The rewrite added secret placeholders (${unknown.join(", ")}); Enter will refuse.`);
@@ -486,22 +512,38 @@ export function rewriteWarnings({ redactedDraft, redactedAgents, prompt, secrets
 // clearKeys
 // ---------------------------------------------------------------------------
 
-export function clearKeys(kind, lines) {
+// Clears the composer wherever the cursor is, with no history or focus
+// navigation: at each row, to its end, to its start, a backspace joining the row
+// above and a delete joining the row below.
+export function clearKeys(kind, rows) {
   if (kind !== "claude" && kind !== "codex") throw new Error(`unknown agent kind: ${kind}`);
   const keys = [];
-  for (let i = 0; i < lines + 1; i++) {
-    keys.push("ctrl-e", "ctrl-u", "backspace");
+  for (let i = 0; i < rows + 1; i++) {
+    keys.push("ctrl-e", "ctrl-u", "backspace", "delete");
   }
   return keys;
 }
 
-// ---------------------------------------------------------------------------
-// opencodeCommand
-// ---------------------------------------------------------------------------
-
 // A private temp dir made by mktemp for one run.
 export function isPrivateTempDir(path) {
   return typeof path === "string" && /^\/(?:[^\0\n]*\/)?prompt-improver\.[A-Za-z0-9]{6}$/.test(path) && !path.split("/").includes("..");
+}
+
+// A path mktemp may have made for a run, for removal: absolute, with its name.
+export function removableTempDir(path) {
+  return typeof path === "string" && path.startsWith("/") && !path.includes("\n") && /\/prompt-improver\.[A-Za-z0-9]{6}$/.test(path);
+}
+
+// Removes the runs' dirs left behind (a closed overlay can drop the task that
+// would have cleaned up): the user's own, in the temp dir, a couple of minutes old.
+export function staleTempDirsCommand(parent, uid) {
+  return {
+    command: "find",
+    args: [
+      parent, "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????",
+      "-user", uid, "-mmin", "+2", "-exec", "rm", "-rf", "--", "{}", "+",
+    ],
+  };
 }
 
 // opencode runs with a private config (XDG_CONFIG_HOME) and a private, throwaway
