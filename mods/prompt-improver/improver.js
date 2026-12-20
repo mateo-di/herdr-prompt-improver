@@ -371,7 +371,7 @@ export function clearKeys(kind, lines) {
   if (kind !== "claude" && kind !== "codex") throw new Error(`unknown agent kind: ${kind}`);
   const keys = [];
   for (let i = 0; i < lines + 1; i++) {
-    keys.push("ctrl+e", "ctrl+u", "backspace");
+    keys.push("ctrl-e", "ctrl-u", "backspace");
   }
   return keys;
 }
@@ -380,7 +380,7 @@ export function clearKeys(kind, lines) {
 // opencodeCommand
 // ---------------------------------------------------------------------------
 
-export function opencodeCommand({ rewriterDir, model, message }) {
+export function opencodeCommand({ rewriterDir, model, message, env: extra = {} }) {
   const env = [
     "-u", "OPENCODE_CONFIG",
     "-u", "OPENCODE_CONFIG_DIR",
@@ -389,6 +389,11 @@ export function opencodeCommand({ rewriterDir, model, message }) {
     "OPENCODE_DISABLE_CLAUDE_CODE=1",
     "OPENCODE_DISABLE_PROJECT_CONFIG=1",
   ];
+  // GNU env stops option parsing at the first NAME=VALUE, so these follow the -u pairs.
+  for (const [name, value] of Object.entries(extra ?? {})) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || typeof value !== "string" || value.trim() === "") continue;
+    env.push(`${name}=${value.trim()}`);
+  }
   const args = env.concat([
     "opencode",
     "run",

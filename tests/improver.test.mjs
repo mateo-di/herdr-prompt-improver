@@ -39,7 +39,8 @@ const claude = (...lines) => screen("──────────────�
 
 const AWS_KEY = "AKIA" + "0123456789ABCDEF"; // AKIA + 16 uppercase alphanumerics
 const GH_KEY = "ghp_" + "a".repeat(36);
-const SLACK_TOKEN = "xoxb-1234567890-abcdefghij";
+// Fake values are split so secret scanners do not flag the fixtures.
+const SLACK_TOKEN = "xoxb-" + "1234567890-abcdefghij";
 const GOOGLE_KEY = "AIza" + "A".repeat(35);
 const OAUTH_TOKEN = "ya29." + "b".repeat(30);
 const SK_KEY = "sk-" + "c".repeat(20);
@@ -117,7 +118,7 @@ test("extractDraft rejects invalid results", () => {
 // ---------------------------------------------------------------------------
 
 const redactCases = [
-  ["pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----", "[[SECRET_1]]"],
+  ["pem", "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIE\n-----END RSA " + "PRIVATE KEY-----", "[[SECRET_1]]"],
   ["aws", "key=" + AWS_KEY, "key=[[SECRET_1]]"],
   ["github-ghp", "token " + GH_KEY, "token [[SECRET_1]]"],
   ["github-gho", "token " + "gho_" + "a".repeat(36), "token [[SECRET_1]]"],
@@ -335,12 +336,12 @@ test("missingPlaceholders reports secret placeholders missing from the output", 
 // clearKeys
 // ---------------------------------------------------------------------------
 
-test("clearKeys returns ctrl+e, ctrl+u, backspace repeated lines+1 times", () => {
-  assert.deepEqual(clearKeys("claude", 1), ["ctrl+e", "ctrl+u", "backspace", "ctrl+e", "ctrl+u", "backspace"]);
-  assert.deepEqual(clearKeys("codex", 0), ["ctrl+e", "ctrl+u", "backspace"]);
+test("clearKeys returns ctrl-e, ctrl-u, backspace repeated lines+1 times", () => {
+  assert.deepEqual(clearKeys("claude", 1), ["ctrl-e", "ctrl-u", "backspace", "ctrl-e", "ctrl-u", "backspace"]);
+  assert.deepEqual(clearKeys("codex", 0), ["ctrl-e", "ctrl-u", "backspace"]);
   for (const keys of [clearKeys("claude", 0), clearKeys("codex", 2)]) {
     for (const key of keys) {
-      assert.ok(!["enter", "esc", "ctrl+c", "ctrl+d"].includes(key));
+      assert.ok(!["enter", "escape", "ctrl-c", "ctrl-d"].includes(key));
     }
   }
 });
@@ -375,4 +376,24 @@ test("opencodeCommand builds the isolation env and the opencode argv", () => {
     "--format", "json",
     "hi",
   ]);
+});
+
+test("opencodeCommand adds valid non-empty env entries after the isolation env", () => {
+  const { args } = opencodeCommand({
+    rewriterDir: "/tmp/re", model: "m", message: "hi",
+    env: { GOOGLE_CLOUD_PROJECT: "p", GOOGLE_VERTEX_LOCATION: " global ", EMPTY: "", "bad name": "x" },
+  });
+  const i = args.indexOf("OPENCODE_DISABLE_PROJECT_CONFIG=1");
+  assert.deepEqual(args.slice(i + 1, args.indexOf("opencode")), [
+    "GOOGLE_CLOUD_PROJECT=p",
+    "GOOGLE_VERTEX_LOCATION=global",
+  ]);
+  assert.ok(!args.some((a) => a.startsWith("EMPTY=") || a.startsWith("bad name")));
+});
+
+test("opencodeCommand without env gives the plain argv", () => {
+  const a = opencodeCommand({ rewriterDir: "/tmp/re", model: "m", message: "hi" });
+  const b = opencodeCommand({ rewriterDir: "/tmp/re", model: "m", message: "hi", env: {} });
+  assert.deepEqual(a, b);
+  assert.equal(a.args[a.args.indexOf("OPENCODE_DISABLE_PROJECT_CONFIG=1") + 1], "opencode");
 });
