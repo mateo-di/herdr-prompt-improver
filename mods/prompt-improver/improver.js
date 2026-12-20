@@ -74,7 +74,8 @@ export const pasteChips = (text) => String(text).match(PASTE_CHIP) ?? [];
 // A chip whose label is split across rows, e.g. "[Past" / "ed Content 2000
 // chars]", is invisible to pasteChips, so chips are also detected on the text
 // with all whitespace removed.
-const PASTED_LABEL = /\[(?:Pastedtext|PastedContent|Image|\.\.\.Truncatedtext)/i;
+// The number is required, so markdown such as "[ImageMagick](url)" is not a chip.
+const PASTED_LABEL = /\[(?:\.\.\.)?(?:Pastedtext#\d|Truncatedtext#\d|PastedContent\d|Image#\d)/i;
 export const hasPasteChip = (text) => PASTED_LABEL.test(String(text ?? "").replace(/\s+/g, ""));
 
 export function agentKind(app) {
@@ -181,6 +182,17 @@ const SECRET_PATTERNS = [
   },
 ];
 
+// "secret:\n  password: x": a value after a line break that is itself a key (a
+// bare word ending in ":", or a quoted word followed by ":") is not the value.
+// On one line, "password=\"x:\"" and "token: abc:" are values.
+function isNestedKey(m, text, start, secret) {
+  const sep = /[:=](\s*)["']?$/.exec(m[0].slice(0, m[0].length - secret.length))?.[1] ?? "";
+  if (!sep.includes("\n")) return false;
+  const g = [2, 3, 4, 5].find((n) => typeof m[n] === "string");
+  if (g === 5) return secret.endsWith(":");
+  return (g === 2 || g === 3) && text[start + secret.length + 1] === ":";
+}
+
 // The secrets in a text as merged spans { start, end, secret }: overlapping
 // matches become one span (their union), so no part of a secret is left behind.
 export function findSecrets(text) {
@@ -197,7 +209,7 @@ export function findSecrets(text) {
       const secret = p.group === -1 ? m[0] : [].concat(p.group).map((g) => m[g]).find((v) => typeof v === "string");
       if (typeof secret !== "string" || secret.length === 0 || secret.length < (p.minLen ?? 0)) continue;
       const start = m.index + m[0].length - secret.length;
-      if (p.nested && secret.endsWith(":")) {
+      if (p.nested && isNestedKey(m, text, start, secret)) {
         // Rescan from the key, one character back so the match's own prefix group fits.
         re.lastIndex = start - 1;
         continue;
@@ -215,22 +227,33 @@ export function findSecrets(text) {
   return merged.map((m) => ({ ...m, secret: text.slice(m.start, m.end) }));
 }
 
-// True when a secret spans a row boundary in the rows joined without a space:
-// sending the rows joined by a space would leak its tail.
+// True when sending the draft's rows joined by a space would leave part of a
+// secret unredacted that the rows joined without one hold: a secret wrapped
+// across rows, or one that only starts after a word broke at a row end.
 export function wrapsSecret(draft) {
   const rows = draft.parts;
   if (rows.length < 2) return false;
   const joined = rows.join("");
-  // The offset after each row, where a row boundary falls.
-  const boundaries = [];
+  const sent = rows.join(" ");
+  const starts = [];
   let at = 0;
   for (const row of rows) {
+    starts.push(at);
     at += row.length;
-    if (at < joined.length) boundaries.push(at);
   }
-  for (const m of findSecrets(joined)) {
-    for (const b of boundaries) {
-      if (m.start < b && b < m.end) return true;
+  const covered = new Array(sent.length).fill(false);
+  for (const m of findSecrets(sent)) covered.fill(true, m.start, m.end);
+  const candidates = [...findSecrets(joined)];
+  for (let r = 1; r < rows.length; r++) {
+    const b = starts[r];
+    if (!/\w/.test(joined[b - 1]) || !/\w/.test(joined[b])) continue;
+    for (const m of findSecrets(joined.slice(b, b + 1024))) candidates.push({ start: m.start + b, end: m.end + b });
+  }
+  for (const m of candidates) {
+    let r = 0;
+    for (let i = m.start; i < m.end; i++) {
+      while (r + 1 < rows.length && starts[r + 1] <= i) r++;
+      if (!covered[i + r]) return true;
     }
   }
   return false;
@@ -552,12 +575,12 @@ export function clearKeys(kind, rows) {
 
 // A private temp dir made by mktemp for one run.
 export function isPrivateTempDir(path) {
-  return typeof path === "string" && /^\/(?:[^\0\n]*\/)?prompt-improver\.[A-Za-z0-9]{6}$/.test(path) && !path.split("/").includes("..");
+  return typeof path === "string" && /^\/(?:[^\0\n]*\/)?prompt-improver\.[A-Za-z0-9]{10}$/.test(path) && !path.split("/").includes("..");
 }
 
 // A path mktemp may have made for a run, for removal: absolute, with its name.
 export function removableTempDir(path) {
-  return typeof path === "string" && path.startsWith("/") && !path.includes("\n") && /\/prompt-improver\.[A-Za-z0-9]{6}$/.test(path);
+  return typeof path === "string" && path.startsWith("/") && !path.includes("\n") && /\/prompt-improver\.[A-Za-z0-9]{10}$/.test(path);
 }
 
 // Removes the runs' dirs left behind (a closed overlay can drop the task that
@@ -569,16 +592,35 @@ export function staleTempDirsCommand(parent, uid, timeoutMs) {
     command: "find",
     args: [
       parent, "-maxdepth", "1", "-type", "d",
-      "-regextype", "posix-extended", "-regex", ".*/prompt-improver\\.[A-Za-z0-9]{6}",
+      "-name", "prompt-improver.??????????",
       "-user", uid, "-mmin", `+${minutes}`, "-exec", "rm", "-rf", "--", "{}", "+",
     ],
   };
 }
 
+// The opencode binary to run. A version-manager shim breaks under the private
+// XDG_CONFIG_HOME (it cannot find its own config), so a name is resolved to the
+// real path with the normal environment first; `whichResult` is that exec result.
+export function resolveOpencodeBin(setting, whichResult) {
+  if (typeof setting === "string" && setting.startsWith("/")) return setting;
+  if (whichResult?.code === 0) {
+    const path = stripOneNewline(whichResult.stdout);
+    if (typeof path === "string" && path.startsWith("/") && !path.includes("\n")) return path;
+  }
+  return setting;
+}
+
+// The first non-empty stderr line, for the error message: cleaned, capped.
+export function stderrNote(stderr) {
+  if (typeof stderr !== "string") return "";
+  const line = sanitize(stderr).split("\n").find((l) => l.trim() !== "") ?? "";
+  return line.trim().slice(0, 200);
+}
+
 // opencode runs with a private config (XDG_CONFIG_HOME) and a private, throwaway
 // data dir with an in-memory database, so the message is written nowhere
 // shared. `env` adds NAME=VALUE pairs (the Vertex project and location).
-export function opencodeCommand({ rewriterDir, dataDir, model, message, env: extra = {} }) {
+export function opencodeCommand({ rewriterDir, dataDir, model, message, bin = "opencode", env: extra = {} }) {
   if (typeof dataDir !== "string" || dataDir === "") throw new TypeError("dataDir is required");
   const env = [
     "-u", "OPENCODE_CONFIG",
@@ -599,7 +641,7 @@ export function opencodeCommand({ rewriterDir, dataDir, model, message, env: ext
     env.push(`${name}=${value.trim()}`);
   }
   const args = env.concat([
-    "opencode",
+    bin,
     "run",
     "--standalone",
     "--agent", "prompt-rewriter",

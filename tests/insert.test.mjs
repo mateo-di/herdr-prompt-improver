@@ -71,16 +71,18 @@ test("a composer that is not cleared gets no paste and keeps the rewrite on the 
   assert.ok(!log.some(([n]) => n === "terminal.paste"));
 });
 
-test("a leftover piece of the draft or an unknown suggestion counts as not cleared", async () => {
+test("a leftover piece of the draft is not cleared, ghost text is", async () => {
   const left = setup({ screens: [draftScreen, claudeScreen("❯ fix it")] });
   const partly = setup({ screens: [claudeScreen("❯ fix it"), claudeScreen("❯ it")] });
   assert.equal((await insertRewrite(partly.deps, { ...job, draft: { text: "fix it" } })).ok, false);
   assert.ok(!partly.log.some(([n]) => n === "terminal.paste"));
   assert.equal((await insertRewrite(left.deps, job)).ok, false);
   assert.ok(!left.log.some(([n]) => n === "terminal.paste"));
-  const hint = setup({ screens: [draftScreen, claudeScreen("❯ add a regression test")] });
-  assert.equal((await insertRewrite(hint.deps, job)).ok, false);
-  assert.ok(!hint.log.some(([n]) => n === "terminal.paste"));
+  const hint = setup({ screens: [draftScreen, claudeScreen("❯ add a regression test"), claudeScreen("❯ add a regression test"), claudeScreen("❯ REWRITE")] });
+  assert.equal((await insertRewrite(hint.deps, job)).ok, true);
+  const wrapped = setup({ screens: [claudeScreen("❯ fixit", "  now"), claudeScreen("❯ fix i", "  t now")] });
+  assert.equal((await insertRewrite(wrapped.deps, { ...job, draft: { text: "fixit now" } })).ok, false);
+  assert.ok(!wrapped.log.some(([n]) => n === "terminal.paste"));
 });
 
 test("an agent that is gone after the clear gets no paste", async () => {
@@ -267,7 +269,7 @@ test("Esc after the keys never pastes and never leaves secrets on the clipboard"
   sent.deps.aborted = () => sentKey;
   const secret = await insertRewrite(sent.deps, { ...job, prompt: "use SECRETVALUE", hasSecrets: true });
   assert.equal(secret.ok, false);
-  assert.match(secret.message, /^Cancelled\./);
+  assert.match(secret.message, /^Cancelled/);
   assert.ok(!sent.log.some(([n]) => n === "terminal.paste"));
   assert.equal(sent.state.clipboard, "old");
 
@@ -283,10 +285,49 @@ test("Esc after the keys never pastes and never leaves secrets on the clipboard"
   assert.ok(!plain.log.some(([n]) => n === "terminal.paste"));
 });
 
-test("Esc while waiting for the paste abandons with the clipboard rules", async () => {
-  const { deps, log, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, emptyScreen] });
-  deps.aborted = () => log.some(([n]) => n === "terminal.paste");
+
+test("a Codex placeholder differing only in case from the draft is cleared", async () => {
+  const codexScreen = (...rows) => ({ code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text: ["out", ...rows, "  ? for shortcuts"].join("\n") }) });
+  const { deps } = setup({ screens: [codexScreen("› please explain this codebase to me"), codexScreen("› Explain this codebase"), codexScreen("› Explain this codebase"), codexScreen("› REWRITE")] });
+  const r = await insertRewrite(deps, { ...job, kind: "codex", draft: { text: "please explain this codebase to me" } });
+  assert.equal(r.ok, true);
+});
+
+test("one transient restore failure after the paste is retried", async () => {
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+  const write = deps.writeClipboard;
+  let writes = 0;
+  deps.writeClipboard = (t) => {
+    if (++writes === 2) throw new Error("busy");
+    write(t);
+  };
+  assert.deepEqual(await insertRewrite(deps, { ...job, hasSecrets: true }), { ok: true });
+  assert.equal(state.clipboard, "old");
+});
+
+test("a restore that always fails with secrets is reported after the paste", async () => {
+  const { deps } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ use SECRETVALUE")] });
+  const write = deps.writeClipboard;
+  let writes = 0;
+  deps.writeClipboard = (t) => {
+    if (++writes > 1) throw new Error("busy");
+    write(t);
+  };
   const r = await insertRewrite(deps, { ...job, prompt: "use SECRETVALUE", hasSecrets: true });
-  assert.match(r.message, /^Cancelled\./);
+  assert.deepEqual(r, { ok: false, message: "Inserted. Could not restore your clipboard; it may still hold the rewrite with secrets." });
+});
+
+test("Esc during the clear poll never pastes", async () => {
+  const { deps, log } = setup({ screens: [draftScreen, draftScreen, draftScreen] });
+  deps.aborted = () => log.some(([n]) => n === "terminal.send_key");
+  const r = await insertRewrite(deps, job);
+  assert.match(r.message, /^Cancelled after the composer was cleared\./);
+  assert.ok(!log.some(([n]) => n === "terminal.paste"));
+});
+
+test("Esc after the paste still confirms and restores the clipboard", async () => {
+  const { deps, log, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+  deps.aborted = () => log.some(([n]) => n === "terminal.paste");
+  assert.deepEqual(await insertRewrite(deps, job), { ok: true });
   assert.equal(state.clipboard, "old");
 });

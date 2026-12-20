@@ -24,6 +24,8 @@ import {
   staleTempDirsCommand,
   pasteChips,
   stripOneNewline,
+  resolveOpencodeBin,
+  stderrNote,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -584,9 +586,9 @@ test("opencodeCommand needs a data dir and ignores env names it already sets", (
 });
 
 test("isPrivateTempDir only accepts mktemp-shaped paths", () => {
-  assert.ok(isPrivateTempDir("/tmp/prompt-improver.aB3dE9"));
-  assert.ok(isPrivateTempDir("/run/user/1000/prompt-improver.aB3dE9"));
-  for (const bad of ["/", "/home/u", "/tmp/prompt-improver.short", "/tmp/../prompt-improver.aB3dE9x", "/tmp/prompt-improver.aB3dE9/x", "", null, "/tmp/../x/prompt-improver.aB3dE9"]) {
+  assert.ok(isPrivateTempDir("/tmp/prompt-improver.aB3dE9xYz1"));
+  assert.ok(isPrivateTempDir("/run/user/1000/prompt-improver.aB3dE9xYz1"));
+  for (const bad of ["/", "/home/u", "/tmp/prompt-improver.short", "/tmp/../prompt-improver.aB3dE9xYz1x", "/tmp/prompt-improver.aB3dE9xYz1/x", "", null, "/tmp/../x/prompt-improver.aB3dE9xYz1"]) {
     assert.ok(!isPrivateTempDir(bad), String(bad));
   }
 });
@@ -698,16 +700,16 @@ test("rewriteWarnings counts only the secrets in the draft", () => {
 });
 
 test("staleTempDirsCommand builds the find argv", () => {
-  const argv = (ms) => ["/tmp", "-maxdepth", "1", "-type", "d", "-regextype", "posix-extended", "-regex", ".*/prompt-improver\\.[A-Za-z0-9]{6}", "-user", "1000", "-mmin", ms, "-exec", "rm", "-rf", "--", "{}", "+"];
+  const argv = (ms) => ["/tmp", "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????????", "-user", "1000", "-mmin", ms, "-exec", "rm", "-rf", "--", "{}", "+"];
   assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 45000), { command: "find", args: argv("+2") });
   assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 300000), { command: "find", args: argv("+6") });
 });
 
 test("removableTempDir accepts an absolute mktemp-named path", () => {
-  assert.ok(removableTempDir("/tmp/../x/prompt-improver.aB3dE9"));
-  assert.ok(!removableTempDir("prompt-improver.aB3dE9"));
-  assert.ok(!removableTempDir("/tmp/prompt-improver.aB3dE9\n"));
-  assert.ok(!removableTempDir("/tmp/other.aB3dE9"));
+  assert.ok(removableTempDir("/tmp/../x/prompt-improver.aB3dE9xYz1"));
+  assert.ok(!removableTempDir("prompt-improver.aB3dE9xYz1"));
+  assert.ok(!removableTempDir("/tmp/prompt-improver.aB3dE9xYz1\n"));
+  assert.ok(!removableTempDir("/tmp/other.aB3dE9xYz1"));
   assert.ok(!removableTempDir(null));
 });
 
@@ -738,4 +740,58 @@ test("stripOneNewline removes exactly one trailing newline", () => {
   assert.equal(stripOneNewline("/r \n"), "/r ");
   assert.equal(stripOneNewline("/r\n\n"), "/r\n");
   assert.equal(stripOneNewline("/r"), "/r");
+});
+
+test("only a newline-separated key-like value is skipped as a nested key", () => {
+  const cases = [
+    ['password="' + W + ':"', 'password="[[SECRET_1]]"'],
+    ["token: abc123:", "token: [[SECRET_1]]"],
+    ["secret:\n  password: " + W, "secret:\n  password: [[SECRET_1]]"],
+    ['secret:\n  "password": ' + W, 'secret:\n  "password": [[SECRET_1]]'],
+  ];
+  for (const [input, expected] of cases) assert.equal(createRedactor().redact(input), expected, input);
+});
+
+test("wrapsSecret covers word-joined row starts and split prefixes", () => {
+  const tok = "ghp_" + "a".repeat(36);
+  const rows = (...r) => ({ parts: r });
+  assert.ok(wrapsSecret(rows("check", tok.slice(0, 23), tok.slice(23))));
+  assert.ok(wrapsSecret(rows("pass", "word=hunter2xx")));
+  assert.ok(wrapsSecret(rows("Bear", "er abcdefghijklmnopqrstuvwx")));
+  assert.ok(wrapsSecret(rows("https://us", "er:pass1234@host")));
+  assert.ok(wrapsSecret(rows("--pass", "word hunter22")));
+  assert.ok(!wrapsSecret(rows("key", "use " + tok + " now")));
+  assert.ok(!wrapsSecret(rows("key:", tok)));
+  assert.ok(!wrapsSecret(rows('password="two', "words and")));
+});
+
+test("chips need a number and do not flag markdown links", () => {
+  const chips = (...r) => extractDraft("claude", claude("❯ " + r[0], ...r.slice(1).map((x) => "  " + x))).chips;
+  assert.equal(chips("see [Truncated text #1 +20 lines]"), true);
+  assert.equal(chips("see [Past", "ed", "Content 2000 chars]"), true);
+  assert.equal(chips("see [Image #2]"), true);
+  assert.equal(chips("see [ImageMagick](url)"), false);
+  assert.equal(chips("see [Image tag](x)"), false);
+});
+
+test("opencodeCommand runs the given binary", () => {
+  const { args } = opencodeCommand({ rewriterDir: "/r", dataDir: "/d", model: "m", message: "hi", bin: "/opt/bin/opencode" });
+  assert.equal(args[args.indexOf("OPENCODE_CONFIG_PROJECT_DISABLE=1") + 1], "/opt/bin/opencode");
+  assert.ok(!args.includes("opencode"));
+});
+
+test("resolveOpencodeBin prefers an absolute setting, then a mise path, else the setting", () => {
+  assert.equal(resolveOpencodeBin("/x/oc", { code: 0, stdout: "/y/oc\n" }), "/x/oc");
+  assert.equal(resolveOpencodeBin("opencode", { code: 0, stdout: "/y/oc\n" }), "/y/oc");
+  assert.equal(resolveOpencodeBin("opencode", { code: 1, stdout: "" }), "opencode");
+  assert.equal(resolveOpencodeBin("opencode", null), "opencode");
+  assert.equal(resolveOpencodeBin("opencode", { code: 0, stdout: "relative/oc\n" }), "opencode");
+  assert.equal(resolveOpencodeBin("opencode", { code: 0, stdout: "/y/a\nb\n" }), "opencode");
+});
+
+test("stderrNote is the first non-empty line, cleaned and capped", () => {
+  assert.equal(stderrNote("\n\nmise ERROR opencode is not a valid shim\nmore"), "mise ERROR opencode is not a valid shim");
+  assert.equal(stderrNote("\x1b[31mred\x1b[0m\nx"), "red");
+  assert.equal(stderrNote("a".repeat(300)).length, 200);
+  assert.equal(stderrNote(undefined), "");
 });

@@ -15,12 +15,14 @@ const norm = (s) => String(s).replace(/\s+/g, " ").trim();
 
 const strip = (s) => String(s).replace(/\s+/g, "");
 
-// Cleared: the composer is there and empty. A placeholder the draft itself
-// contains cannot be told from a leftover of it, so that is not cleared; a
-// partly cleared composer is never cleared, however little is left.
-function isCleared(composer, draftNorm) {
-  if (!composer || !composer.empty) return false;
-  return !(composer.placeholder && draftNorm.toLowerCase().includes(norm(composer.placeholder).toLowerCase()));
+// Cleared: before the clear the composer held exactly the draft, so any real
+// leftover is a contiguous piece of it. Text that is not a piece of the draft is
+// a ghost suggestion or a placeholder, which the composer shows when empty.
+function isCleared(composer, draftText) {
+  if (!composer) return false;
+  if (composer.empty && composer.placeholder === undefined) return true;
+  const left = strip(composer.placeholder ?? composer.text);
+  return !strip(draftText).includes(left);
 }
 
 // deps: { run(name, args), focused(), readScreen(terminal), readClipboard(),
@@ -68,11 +70,12 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
   if (aborted()) return failure("Cancelled; nothing was changed.");
 
   try {
-    const original = norm(before.text);
+    const original = before.text;
     for (const keys of clearKeys(kind, before.rows.length)) run("terminal.send_key", { keys, terminal });
     let cleared = null;
     for (let i = 0; i < CLEAR_TRIES; i++) {
       await sleep(POLL_MS);
+      if (aborted()) return abandon("Cancelled after the composer was cleared.");
       cleared = await composer();
       if (isCleared(cleared, original)) break;
     }
@@ -93,17 +96,25 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
     const head = strip(prompt).slice(0, HEAD_CHARS);
     const chipCount = (c) => (c.empty ? 0 : pasteChips(c.text).length);
     const chipsBefore = chipCount(again);
+    // No abort check from here: once pasted, the loop runs out so the clipboard
+    // is restored and the message is true.
     for (let i = 0; i < PASTE_TRIES; i++) {
-      if (aborted()) return abandon("Cancelled.");
       await sleep(POLL_MS);
       const now = await composer();
       if (!now || now.empty) continue;
       if (strip(now.text).includes(head) || chipCount(now) > chipsBefore) {
         // The paste worked; a clipboard that will not restore does not undo it.
+        for (let t = 0; t < 2; t++) {
+          try {
+            writeClipboard(saved ?? "");
+            return { ok: true };
+          } catch {}
+        }
+        if (!hasSecrets) return { ok: true };
         try {
-          writeClipboard(saved ?? "");
+          writeClipboard("");
         } catch {}
-        return { ok: true };
+        return failure("Inserted. Could not restore your clipboard; it may still hold the rewrite with secrets.");
       }
     }
     return abandon("The paste was not seen in the composer.");

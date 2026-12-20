@@ -14,12 +14,13 @@ import {
 import {
   agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
   parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
-  staleTempDirsCommand, stripOneNewline, opencodeCommand,
+  staleTempDirsCommand, stripOneNewline, opencodeCommand, resolveOpencodeBin, stderrNote,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
 const DEFAULTS = {
   model: "google-vertex/gemini-4-neon",
+  opencode: "opencode",
   timeout_ms: 45000,
   max_draft_chars: 8000,
   agents_md_chars: 4000,
@@ -46,6 +47,7 @@ async function loadSettings(dir) {
     const manifest = JSON.parse((await readTextFile(`${dir}/mod.json`)) ?? "{}");
     const s = manifest?.settings ?? {};
     if (typeof s.model === "string" && s.model.trim()) out.model = s.model.trim();
+    if (typeof s.opencode === "string" && s.opencode.trim()) out.opencode = s.opencode.trim();
     for (const k of ["vertex_project", "vertex_location"]) {
       if (typeof s[k] === "string") out[k] = s[k].trim();
     }
@@ -186,7 +188,7 @@ export default class PromptImprover extends View {
   async runOpencode(dir, settings, message) {
     let tmp = null;
     try {
-      const made = await exec("mktemp", ["-d", "-t", "prompt-improver.XXXXXX"], { timeout: 5000 });
+      const made = await exec("mktemp", ["-d", "-t", "prompt-improver.XXXXXXXXXX"], { timeout: 5000 });
       // mktemp prints the path and one newline; anything else belongs to the name.
       const path = made.code === 0 ? made.stdout.replace(/\n$/, "") : "";
       if (!isPrivateTempDir(path)) {
@@ -195,7 +197,11 @@ export default class PromptImprover extends View {
       }
       tmp = path;
       await this.removeStaleDirs(tmp, settings.timeout_ms);
+      const which = settings.opencode.startsWith("/")
+        ? null
+        : await exec("mise", ["which", settings.opencode], { timeout: 5000 }).catch(() => null);
       const { command, args } = opencodeCommand({
+        bin: resolveOpencodeBin(settings.opencode, which),
         rewriterDir: `${dir}/rewriter`,
         dataDir: tmp,
         model: settings.model,
@@ -206,8 +212,9 @@ export default class PromptImprover extends View {
       const r = await exec(command, args, { cwd: tmp, timeout: settings.timeout_ms });
       if (r.code === 0) return { stdout: r.stdout };
       const how = r.code == null ? `timed out after ${settings.timeout_ms} ms` : `exit ${r.code}`;
+      const note = r.code == null ? "" : stderrNote(r.stderr);
       return {
-        error: `opencode failed (${how}). Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json for Vertex models.`,
+        error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json for Vertex models.`,
       };
     } catch {
       return { error: "Could not start opencode." };
