@@ -1,17 +1,21 @@
 // Prompt improver: rewrites the draft in the focused Claude Code or Codex composer
 // into a clear English prompt with opencode, shows a preview, and on Enter puts it
 // back into that composer without submitting. Esc leaves the draft untouched.
-// Pure logic lives in improver.js; this file is the overlay and the host calls.
-// The draft, AGENTS.md and the rewrite are never logged or written to a file.
+// Pure logic lives in improver.js and insert.js; this file is the overlay and the
+// host calls. This mod never logs or writes the draft, AGENTS.md or the rewrite.
+// opencode runs with a private config, a throwaway data dir with an in-memory
+// database, and that dir as its cwd, deleted after each run; the redacted message
+// is still visible in the process list while the run lasts.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   theme, exec, hc, run, appHome, checking, focused, agents, readTextFile, closeOverlay, props,
 } from "herdr";
 import {
-  agentKind, extractDraft, createRedactor, buildMessage, parseOpencode, parseRewrite,
-  missingLiterals, missingPlaceholders, clearKeys, opencodeCommand,
+  agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
+  parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, opencodeCommand,
 } from "./improver.js";
+import { insertRewrite } from "./insert.js";
 
 const DEFAULTS = {
   model: "google-vertex/gemini-4-neon",
@@ -104,6 +108,8 @@ export default class PromptImprover extends View {
     if (this.closed) return;
     const draft = extractDraft(kind, screen);
     if (!draft) return this.fail(cx, "No draft found in the composer.");
+    if (draft.chips) return this.fail(cx, "The draft has pasted content or images the mod cannot see; nothing was sent.");
+    if (wrapsSecret(draft)) return this.fail(cx, "A secret seems to wrap across lines; nothing was sent.");
     this.target = { terminal, kind, draft };
 
     // Context: the repo name and AGENTS.md, nothing else.
@@ -115,103 +121,110 @@ export default class PromptImprover extends View {
       const root = top?.code === 0 ? top.stdout.trim() : "";
       if (root) {
         repo = baseName(root);
-        agentsMd = await readTextFile(`${root}/AGENTS.md`).catch(() => null);
+        agentsMd = await readAgentsMd({ exec, readTextFile }, root);
       }
     }
     if (this.closed) return;
 
     const redactor = createRedactor();
-    const redactedDraft = redactor.redact(draft.text);
-    let message;
+    let prepared;
     try {
-      message = buildMessage(
-        { repo, agentsMd: agentsMd == null ? null : redactor.redact(agentsMd), draft: redactedDraft },
-        { agentsMdChars: settings.agents_md_chars, maxDraftChars: settings.max_draft_chars },
-      );
+      prepared = prepareMessage(redactor, { repo, agentsMd, draft: draft.text }, {
+        agentsMdChars: settings.agents_md_chars,
+        maxDraftChars: settings.max_draft_chars,
+      });
     } catch (e) {
       return this.fail(cx, String(e?.message ?? e));
     }
     this.redactor = redactor;
+    this.redactedDraft = prepared.redactedDraft;
 
     this.phase = "rewriting";
     cx.notify();
-    const { command, args } = opencodeCommand({
-      rewriterDir: `${dir}/rewriter`,
-      model: settings.model,
-      message,
-      // The private opencode config hides the user's provider block; empty means the inherited env applies.
-      env: { GOOGLE_CLOUD_PROJECT: settings.vertex_project, GOOGLE_VERTEX_LOCATION: settings.vertex_location },
-    });
-    let r;
-    try {
-      r = await exec(command, args, { timeout: settings.timeout_ms });
-    } catch {
-      return this.fail(cx, "Could not start opencode.");
-    }
+    const result = await this.runOpencode(dir, settings, prepared.message);
     if (this.closed) return;
-    if (r.code !== 0) return this.fail(cx, `opencode failed (exit ${r.code}, timeout ${settings.timeout_ms} ms). Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json for Vertex models.`);
+    if (result.error) return this.fail(cx, result.error);
+
     let parsed;
     try {
-      parsed = parseRewrite(parseOpencode(r.stdout), draft.text.length);
+      parsed = parseRewrite(parseOpencode(result.stdout), draft.text.length);
     } catch (e) {
-      return this.fail(cx, `The model's answer could not be used: ${String(e?.message ?? e).split(":")[0]}.`);
+      const why = String(e?.message ?? e);
+      return this.fail(cx, `The model's answer could not be used: ${why.startsWith("opencode error") ? why : why.split(":")[0]}.`);
     }
 
-    const warnings = [];
-    if (redactor.count() > 0) warnings.push(`${redactor.count()} secret(s) were hidden from the model and will be restored on insert.`);
-    const lostPlaceholders = missingPlaceholders(redactedDraft, parsed.prompt);
-    if (lostPlaceholders.length) warnings.push(`Secret placeholder(s) missing from the rewrite: ${lostPlaceholders.join(", ")}.`);
-    const lost = missingLiterals(draft.text, parsed.prompt);
-    if (lost.length) warnings.push(`Not in the rewrite: ${lost.join(", ")}`);
+    const warnings = rewriteWarnings({
+      redactedDraft: prepared.redactedDraft,
+      redactedAgents: prepared.redactedAgents,
+      prompt: parsed.prompt,
+      secrets: redactor.count(),
+    });
     this.result = { ...parsed, warnings };
     this.phase = "preview";
     cx.notify();
   }
 
-  // Enter: re-check the draft, focus, clear the composer, paste the rewrite, never submit.
+  // One opencode run in a throwaway dir that is removed afterwards, whatever happens.
+  async runOpencode(dir, settings, message) {
+    let tmp = null;
+    try {
+      const made = await exec("mktemp", ["-d", "-t", "prompt-improver.XXXXXX"], { timeout: 5000 });
+      tmp = made.code === 0 ? made.stdout.trim() : null;
+      if (!isPrivateTempDir(tmp)) {
+        tmp = null;
+        return { error: "Could not create a private temp dir." };
+      }
+      const { command, args } = opencodeCommand({
+        rewriterDir: `${dir}/rewriter`,
+        dataDir: tmp,
+        model: settings.model,
+        message,
+        // The private opencode config hides the user's provider block; empty means the inherited env applies.
+        env: { GOOGLE_CLOUD_PROJECT: settings.vertex_project, GOOGLE_VERTEX_LOCATION: settings.vertex_location },
+      });
+      const r = await exec(command, args, { cwd: tmp, timeout: settings.timeout_ms });
+      if (r.code === 0) return { stdout: r.stdout };
+      const how = r.code == null ? `timed out after ${settings.timeout_ms} ms` : `exit ${r.code}`;
+      return {
+        error: `opencode failed (${how}). Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json for Vertex models.`,
+      };
+    } catch {
+      return { error: "Could not start opencode." };
+    } finally {
+      if (isPrivateTempDir(tmp)) await exec("rm", ["-rf", "--", tmp], { timeout: 5000 }).catch(() => {});
+    }
+  }
+
+  // Enter: re-check, focus, clear the composer, paste the rewrite, never submit.
   async insert(cx) {
     if (this.phase !== "preview" || checking()) return;
+    const { terminal, kind, draft } = this.target;
+    if (unknownPlaceholders(this.redactedDraft, this.result.prompt).length) {
+      return this.fail(cx, "The rewrite added secret placeholders; nothing was inserted.");
+    }
     this.phase = "inserting";
     this.message = "Inserting…";
     cx.notify();
-    const { terminal, kind, draft } = this.target;
-
-    const again = extractDraft(kind, await readScreen(terminal).catch(() => null));
-    if (again?.text !== draft.text) return this.fail(cx, "The draft changed. Close this and run it again.");
-
-    const prompt = this.redactor.restore(this.result.prompt);
-    let saved;
+    let outcome;
     try {
-      saved = cx.read_from_clipboard();
+      outcome = await insertRewrite(
+        {
+          run,
+          focused,
+          readScreen,
+          readClipboard: () => cx.read_from_clipboard(),
+          writeClipboard: (text) => cx.write_to_clipboard(text),
+          sleep: (ms) => cx.sleep(ms),
+          extract: readComposer,
+        },
+        { terminal, kind, draft, prompt: this.redactor.restore(this.result.prompt, this.redactedDraft) },
+      );
     } catch {
-      saved = undefined;
+      outcome = { ok: false, message: "Inserting failed." };
     }
-    const restoreClipboard = () => {
-      try {
-        cx.write_to_clipboard(saved ?? "");
-      } catch {}
-    };
-
-    try {
-      cx.write_to_clipboard(prompt);
-      run("pane.focus", { terminal });
-      // The host applies commands asynchronously: give the focus a moment to land.
-      await cx.sleep(80);
-      // Clear only once focus is confirmed, so a failed focus never wipes the draft.
-      if (focused()?.terminal !== terminal) {
-        restoreClipboard();
-        return this.fail(cx, "Could not focus the agent's terminal; nothing was sent.");
-      }
-      for (const keys of clearKeys(kind, draft.lines)) run("terminal.send_key", { keys, terminal });
-      run("terminal.paste");
-      // The paste is read from the clipboard once the host handles the command.
-      await cx.sleep(150);
-    } catch {
-      restoreClipboard();
-      return this.fail(cx, "Inserting failed.");
-    }
-    restoreClipboard();
-    this.dismiss();
+    this.phase = "preview";
+    if (outcome.ok) return this.dismiss();
+    this.fail(cx, outcome.message);
   }
 
   render(cx) {
@@ -226,15 +239,20 @@ export default class PromptImprover extends View {
       return v_flex().flex_1().min_h(0).gap(8)
         .child(v_flex().id("pi-prompt").flex_1().min_h(0).overflow_y_scrollbar().gap(2)
           .children(lines.map((l) => (l === "" ? div().h(8) : div().whitespace_normal().text_color(t.foreground).child(l)))))
-        .when(Boolean(this.result.changes), (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child(this.result.changes)))
-        .children(this.result.warnings.map((w) => div().flex_none().text_size(12).text_color(t.blocked).child(`! ${w}`)));
+        // Capped so the notes can never push the rewrite out of view.
+        .child(v_flex().flex_none().max_h(96).overflow_hidden().gap(2).text_size(12)
+          .when(Boolean(this.result.changes), (el) => el.child(div().text_color(t.dim).child(this.result.changes)))
+          .children(this.result.warnings.map((w) => div().text_color(t.blocked).child(`! ${w}`))));
     };
     const footer = phase === "preview" ? "Enter insert · Esc cancel" : "Esc close";
     return v_flex().id("prompt-improver").track_focus(this.handle).w_full().h_full().min_h(0).p(16).gap(10)
       .bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         const k = e.keystroke;
-        if (k === "escape") this.dismiss();
+        // Mid-insert the sequence must reach its clipboard handling: Esc waits.
+        if (k === "escape") {
+          if (this.phase !== "inserting") this.dismiss();
+        }
         else if (k === "enter" && phase === "preview") cx.spawn((acx) => this.insert(acx));
         else return;
         cx.stop_propagation();
