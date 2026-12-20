@@ -78,13 +78,10 @@ export function extractDraft(kind, result) {
     return null;
   }
   if (screen?.how !== "screen" || screen.complete !== true || typeof screen.text !== "string") return null;
-  const rows = screen.text.split(/\r?\n/);
-  const lines = rows.filter((line) => line.trim()).slice(-45);
+  const lines = screen.text.split(/\r?\n/).filter((line) => line.trim()).slice(-45);
   const k = agentKind(kind);
   if (!k) return null;
-  const draft = k === "claude" ? claudeDraft(lines) : codexDraft(lines);
-  if (!draft || draft.text === "") return null;
-  return draft;
+  return k === "claude" ? claudeDraft(lines) : codexDraft(lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -97,24 +94,20 @@ const SECRET_PATTERNS = [
   {
     re: /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE KEY-----[\s\S]*?-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE KEY-----/,
     group: -1,
-    minLen: 0,
-    flags: "",
   },
-  { re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, group: -1, minLen: 0, flags: "" },
-  { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}/, group: -1, minLen: 0, flags: "" },
-  { re: /\bgithub_pat_[A-Za-z0-9_]{20,}/, group: -1, minLen: 0, flags: "" },
-  { re: /\bxox[abprs]-[A-Za-z0-9-]+/, group: -1, minLen: 0, flags: "" },
-  { re: /\bAIza[0-9A-Za-z_-]{35,}\b/, group: -1, minLen: 0, flags: "" },
-  { re: /\bya29\.[A-Za-z0-9_-]+/, group: -1, minLen: 0, flags: "" },
-  { re: /sk-(?:ant-)?[A-Za-z0-9_-]{20,}/, group: -1, minLen: 0, flags: "" },
+  { re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, group: -1 },
+  { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}/, group: -1 },
+  { re: /\bgithub_pat_[A-Za-z0-9_]{20,}/, group: -1 },
+  { re: /\bxox[abprs]-[A-Za-z0-9-]+/, group: -1 },
+  { re: /\bAIza[0-9A-Za-z_-]{35,}\b/, group: -1 },
+  { re: /\bya29\.[A-Za-z0-9_-]+/, group: -1 },
+  { re: /sk-(?:ant-)?[A-Za-z0-9_-]{20,}/, group: -1 },
   {
     re: /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
     group: -1,
-    minLen: 0,
-    flags: "",
   },
-  { re: /\bBearer[ \t]+([A-Za-z0-9_.\-]{20,})/, group: 1, minLen: 0, flags: "" },
-  { re: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^@\s/]+)(?=@)/, group: 2, minLen: 0, flags: "" },
+  { re: /\bBearer[ \t]+([A-Za-z0-9_.\-]{20,})/, group: 1 },
+  { re: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^@\s/]+)(?=@)/, group: 2 },
   {
     re: /(^|[^A-Za-z0-9_])(password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*(["']?)([^ \t\n\r"']+)/,
     group: 4,
