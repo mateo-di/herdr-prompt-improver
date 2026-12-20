@@ -13,23 +13,24 @@ const HEAD_CHARS = 40;
 const failure = (message) => ({ ok: false, message });
 const norm = (s) => String(s).replace(/\s+/g, " ").trim();
 
-// Cleared: the composer is there and empty, or what is left holds none of the
-// draft's rows. A greyed suggestion in an emptied composer reads as text.
-function isCleared(composer, rows) {
-  if (!composer) return false;
-  if (composer.empty) return true;
-  const left = norm(composer.text);
-  return !rows.some((row) => row !== "" && left.includes(row));
+const strip = (s) => String(s).replace(/\s+/g, "");
+
+// Cleared: the composer is there and empty. A placeholder the draft itself
+// contains cannot be told from a leftover of it, so that is not cleared; a
+// partly cleared composer is never cleared, however little is left.
+function isCleared(composer, draftNorm) {
+  if (!composer || !composer.empty) return false;
+  return !(composer.placeholder && draftNorm.toLowerCase().includes(norm(composer.placeholder).toLowerCase()));
 }
 
 // deps: { run(name, args), focused(), readScreen(terminal), readClipboard(),
-//         writeClipboard(text), sleep(ms), extract(kind, screen) } where extract
-// is improver.js's readComposer. `hasSecrets` says the prompt holds restored
+//         writeClipboard(text), sleep(ms), extract(kind, screen), aborted() } where
+// extract is improver.js's readComposer and aborted says the person pressed Esc. `hasSecrets` says the prompt holds restored
 // secrets, which must never be left on the clipboard. Resolves { ok: true } or
 // { ok: false, message }. A prompt without secrets stays on the clipboard when
 // the insert fails, and the old clipboard comes back only once the paste shows.
 export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSecrets = false }) {
-  const { run, focused, readScreen, readClipboard, writeClipboard, sleep, extract } = deps;
+  const { run, focused, readScreen, readClipboard, writeClipboard, sleep, extract, aborted = () => false } = deps;
   const composer = async () => extract(kind, await readScreen(terminal));
   const focusOk = () => {
     const f = focused();
@@ -42,7 +43,9 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
       if (touched) {
         try {
           writeClipboard(saved ?? "");
-        } catch {}
+        } catch {
+          return failure(`${message} Could not restore your clipboard; it may still hold the rewrite with secrets.`);
+        }
       }
       return failure(`${message} The rewrite holds secrets, so it was not left on the clipboard; run it again.`);
     }
@@ -54,6 +57,7 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
     }
   };
 
+  if (aborted()) return failure("Cancelled; nothing was changed.");
   const before = await composer();
   if (!before || before.empty || before.text !== draft.text) {
     return failure("The draft changed. Close this and run it again.");
@@ -61,9 +65,10 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
   run("pane.focus", { terminal });
   await sleep(FOCUS_MS);
   if (!focusOk()) return failure("Could not focus the agent's terminal; nothing was sent.");
+  if (aborted()) return failure("Cancelled; nothing was changed.");
 
   try {
-    const original = before.parts.map(norm);
+    const original = norm(before.text);
     for (const keys of clearKeys(kind, before.rows.length)) run("terminal.send_key", { keys, terminal });
     let cleared = null;
     for (let i = 0; i < CLEAR_TRIES; i++) {
@@ -79,19 +84,25 @@ export async function insertRewrite(deps, { terminal, kind, draft, prompt, hasSe
     if (!isCleared(again, original)) return abandon("Could not clear the composer. Nothing was pasted.");
     // No await from here to the paste: the focus checked is the focus pasted into.
     if (!focusOk()) return abandon("The terminal lost focus. Nothing was pasted.");
+    if (aborted()) return abandon("Cancelled.");
     saved = readClipboard();
     touched = true;
     writeClipboard(prompt);
     run("terminal.paste");
 
-    const head = norm(prompt).slice(0, HEAD_CHARS);
-    const chipsBefore = again.empty ? [] : pasteChips(again.text);
+    const head = strip(prompt).slice(0, HEAD_CHARS);
+    const chipCount = (c) => (c.empty ? 0 : pasteChips(c.text).length);
+    const chipsBefore = chipCount(again);
     for (let i = 0; i < PASTE_TRIES; i++) {
+      if (aborted()) return abandon("Cancelled.");
       await sleep(POLL_MS);
       const now = await composer();
       if (!now || now.empty) continue;
-      if (norm(now.text).includes(head) || pasteChips(now.text).some((c) => !chipsBefore.includes(c))) {
-        writeClipboard(saved ?? "");
+      if (strip(now.text).includes(head) || chipCount(now) > chipsBefore) {
+        // The paste worked; a clipboard that will not restore does not undo it.
+        try {
+          writeClipboard(saved ?? "");
+        } catch {}
         return { ok: true };
       }
     }

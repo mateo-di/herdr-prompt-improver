@@ -14,7 +14,7 @@ import {
 import {
   agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
   parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
-  staleTempDirsCommand, opencodeCommand,
+  staleTempDirsCommand, stripOneNewline, opencodeCommand,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
@@ -63,7 +63,6 @@ const isRemote = (terminal, ...info) => terminal.includes("/") || info.some((i) 
 
 // `hc read` has no timeout of its own: a hung read must not hang the overlay.
 const READ_MS = 2000;
-const STUCK_MS = 6000;
 const readScreen = (cx, terminal) =>
   Promise.race([
     hc(["read", terminal, "--json", "--lines", "0"]).catch(() => null),
@@ -79,6 +78,7 @@ export default class PromptImprover extends View {
     this.result = null; // { prompt, changes, warnings }
     this.target = null; // { terminal, kind, draft }
     this.closed = false;
+    this.abortRequested = false;
     if (checking()) return;
     this.handle.focus();
     cx.timer.after(300, () => this.handle.focus());
@@ -114,6 +114,7 @@ export default class PromptImprover extends View {
 
     const screen = await readScreen(cx, terminal);
     if (this.closed) return;
+    if (!screen || screen.code !== 0) return this.fail(cx, "Could not read the terminal.");
     const draft = extractDraft(kind, screen);
     if (!draft) return this.fail(cx, "No draft found in the composer.");
     if (draft.chips) return this.fail(cx, "The draft has pasted content or images the mod cannot see; nothing was sent.");
@@ -126,7 +127,7 @@ export default class PromptImprover extends View {
     let agentsMd = null;
     if (cwd) {
       const top = await exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 5000 }).catch(() => null);
-      const root = top?.code === 0 ? top.stdout.trim() : "";
+      const root = top?.code === 0 ? stripOneNewline(top.stdout) : "";
       if (root) {
         repo = baseName(root);
         agentsMd = await readAgentsMd({ exec, readTextFile }, root);
@@ -172,11 +173,11 @@ export default class PromptImprover extends View {
   }
 
   // Dirs from earlier runs that were closed before they could clean up.
-  async removeStaleDirs(tmp) {
+  async removeStaleDirs(tmp, timeoutMs) {
     try {
       const uid = (await exec("id", ["-u"], { timeout: 5000 })).stdout.trim();
       if (!/^\d+$/.test(uid)) return;
-      const { command, args } = staleTempDirsCommand(tmp.slice(0, tmp.lastIndexOf("/")) || "/", uid);
+      const { command, args } = staleTempDirsCommand(tmp.slice(0, tmp.lastIndexOf("/")) || "/", uid, timeoutMs);
       await exec(command, args, { timeout: 10000 });
     } catch {}
   }
@@ -193,7 +194,7 @@ export default class PromptImprover extends View {
         return { error: `Could not create a private temp dir${path && !removableTempDir(path) ? "; an unexpected path was left in place" : ""}.` };
       }
       tmp = path;
-      await this.removeStaleDirs(tmp);
+      await this.removeStaleDirs(tmp, settings.timeout_ms);
       const { command, args } = opencodeCommand({
         rewriterDir: `${dir}/rewriter`,
         dataDir: tmp,
@@ -225,7 +226,7 @@ export default class PromptImprover extends View {
     this.phase = "inserting";
     this.message = "Inserting…";
     cx.notify();
-    this.insertStarted = Date.now();
+    this.abortRequested = false;
     const prompt = this.redactor.restore(this.result.prompt, this.redactedDraft);
     let outcome;
     try {
@@ -238,6 +239,7 @@ export default class PromptImprover extends View {
           writeClipboard: (text) => cx.write_to_clipboard(text),
           sleep: (ms) => cx.sleep(ms),
           extract: readComposer,
+          aborted: () => this.abortRequested,
         },
         { terminal, kind, draft, prompt, hasSecrets: prompt !== this.result.prompt },
       );
@@ -246,6 +248,7 @@ export default class PromptImprover extends View {
     }
     this.phase = "preview";
     if (outcome.ok) return this.dismiss();
+    if (this.abortRequested && outcome.message.startsWith("Cancelled; nothing")) return this.dismiss();
     this.fail(cx, outcome.message);
   }
 
@@ -271,9 +274,10 @@ export default class PromptImprover extends View {
       .bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         const k = e.keystroke;
-        // Mid-insert the sequence must reach its clipboard handling: Esc waits, unless it is stuck.
+        // Mid-insert Esc only asks the sequence to stop; the overlay closes once it has returned.
         if (k === "escape") {
-          if (this.phase !== "inserting" || Date.now() - this.insertStarted > STUCK_MS) this.dismiss();
+          if (this.phase === "inserting") this.abortRequested = true;
+          else this.dismiss();
         }
         else if (k === "enter" && phase === "preview") cx.spawn((acx) => this.insert(acx));
         else return;

@@ -71,6 +71,11 @@ const EMPTY_PLACEHOLDER = {
 // Pasted text and images show as chips whose content is not on the screen.
 const PASTE_CHIP = /\[(?:\.\.\.)?(?:Pasted text #\d+|Truncated text #\d+|Pasted Content|Image #\d+)[^\]]*\]?/gi;
 export const pasteChips = (text) => String(text).match(PASTE_CHIP) ?? [];
+// A chip whose label is split across rows, e.g. "[Past" / "ed Content 2000
+// chars]", is invisible to pasteChips, so chips are also detected on the text
+// with all whitespace removed.
+const PASTED_LABEL = /\[(?:Pastedtext|PastedContent|Image|\.\.\.Truncatedtext)/i;
+export const hasPasteChip = (text) => PASTED_LABEL.test(String(text ?? "").replace(/\s+/g, ""));
 
 export function agentKind(app) {
   if (app === "claude" || app === "claude-code") return "claude";
@@ -102,13 +107,16 @@ export function readComposer(kind, result) {
   const c = (k === "claude" ? claudeComposer : codexComposer)(kept.map((r) => r.line));
   if (!c) return null;
   const text = c.parts.join(" ");
-  if (text === "" || EMPTY_PLACEHOLDER[k](text)) return { empty: true };
+  if (text === "") return { empty: true };
+  // An empty composer that shows a known placeholder is still empty, but the
+  // placeholder is reported so the insert can tell it apart.
+  if (EMPTY_PLACEHOLDER[k](text)) return { empty: true, placeholder: text };
   return {
     text,
     lines: c.parts.length,
     rows: all.slice(kept[c.promptAt].i, kept[c.endAt].i),
     parts: c.parts,
-    chips: pasteChips(text).length > 0 || pasteChips(c.parts.join("")).length > 0,
+    chips: hasPasteChip(text),
   };
 }
 
@@ -130,7 +138,7 @@ const KEYWORD =
 // it), a quote that never closes up to the next whitespace, or a bare word.
 // Four groups; the secret always ends where the match ends.
 const valueOf = (bare) =>
-  `(?:"((?:[^"\\\\\\n]|\\\\.)*)(?=")|'((?:[^'\\\\\\n]|\\\\.)*)(?=')|["']([^\\s]+)|(${bare}))`;
+  `(?:"((?:[^"\\\\\\n]|\\\\.)*)(?=")|'((?:[^'\\\\\\n]|\\\\.)*)(?=')|["']([^\\n]*)|(${bare}))`;
 const VALUE = valueOf(`[^\\s"']+`);
 // After a flag, a word starting with a dash is the next flag, not the value.
 const FLAG_VALUE = valueOf(`[^\\s"'-][^\\s"']*`);
@@ -168,6 +176,8 @@ const SECRET_PATTERNS = [
     ),
     group: [2, 3, 4, 5],
     minLen: 4,
+    // "secret:\n  password: x": a value ending in ":" is the next key, not a value.
+    nested: true,
   },
 ];
 
@@ -187,6 +197,11 @@ export function findSecrets(text) {
       const secret = p.group === -1 ? m[0] : [].concat(p.group).map((g) => m[g]).find((v) => typeof v === "string");
       if (typeof secret !== "string" || secret.length === 0 || secret.length < (p.minLen ?? 0)) continue;
       const start = m.index + m[0].length - secret.length;
+      if (p.nested && secret.endsWith(":")) {
+        // Rescan from the key, one character back so the match's own prefix group fits.
+        re.lastIndex = start - 1;
+        continue;
+      }
       found.push({ start, end: start + secret.length });
     }
   }
@@ -200,15 +215,22 @@ export function findSecrets(text) {
   return merged.map((m) => ({ ...m, secret: text.slice(m.start, m.end) }));
 }
 
-// True when two adjacent screen rows, joined without a space as a wrapped line
-// reads, hold a secret that lies in neither row alone: sending the rows joined
-// by a space would leak its tail.
+// True when a secret spans a row boundary in the rows joined without a space:
+// sending the rows joined by a space would leak its tail.
 export function wrapsSecret(draft) {
   const rows = draft.parts;
-  for (let i = 0; i + 1 < rows.length; i++) {
-    const cut = rows[i].length;
-    for (const m of findSecrets(rows[i] + rows[i + 1])) {
-      if (m.end > cut && m.start < cut) return true;
+  if (rows.length < 2) return false;
+  const joined = rows.join("");
+  // The offset after each row, where a row boundary falls.
+  const boundaries = [];
+  let at = 0;
+  for (const row of rows) {
+    at += row.length;
+    if (at < joined.length) boundaries.push(at);
+  }
+  for (const m of findSecrets(joined)) {
+    for (const b of boundaries) {
+      if (m.start < b && b < m.end) return true;
     }
   }
   return false;
@@ -303,13 +325,17 @@ export function prepareMessage(redactor, { repo, agentsMd, draft }, { agentsMdCh
   return { message, redactedDraft, redactedAgents };
 }
 
+// A command's stdout with exactly one trailing newline removed: any other
+// whitespace belongs to the name, so a path is never trimmed.
+export const stripOneNewline = (s) => (typeof s === "string" && s.endsWith("\n") ? s.slice(0, -1) : s);
+
 // AGENTS.md, only when it resolves (through symlinks) to a regular file inside
 // the repo root, so a link cannot pull in a file from elsewhere.
 export async function readAgentsMd({ exec, readTextFile }, root) {
   // realpath prints the path and one newline; any other whitespace belongs to the name.
   const exact = (r) => {
     if (r.code !== 0 || typeof r.stdout !== "string") return null;
-    const path = r.stdout.endsWith("\n") ? r.stdout.slice(0, -1) : r.stdout;
+    const path = stripOneNewline(r.stdout);
     return path === "" || path.includes("\n") ? null : path;
   };
   try {
@@ -536,12 +562,15 @@ export function removableTempDir(path) {
 
 // Removes the runs' dirs left behind (a closed overlay can drop the task that
 // would have cleaned up): the user's own, in the temp dir, a couple of minutes old.
-export function staleTempDirsCommand(parent, uid) {
+// A live run is never swept: the age floor is its timeout plus a minute.
+export function staleTempDirsCommand(parent, uid, timeoutMs) {
+  const minutes = Math.max(2, Math.ceil(timeoutMs / 60000) + 1);
   return {
     command: "find",
     args: [
-      parent, "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????",
-      "-user", uid, "-mmin", "+2", "-exec", "rm", "-rf", "--", "{}", "+",
+      parent, "-maxdepth", "1", "-type", "d",
+      "-regextype", "posix-extended", "-regex", ".*/prompt-improver\\.[A-Za-z0-9]{6}",
+      "-user", uid, "-mmin", `+${minutes}`, "-exec", "rm", "-rf", "--", "{}", "+",
     ],
   };
 }

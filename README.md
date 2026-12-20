@@ -31,7 +31,7 @@ In `mods/prompt-improver/mod.json`, under `settings`:
 - Local agents only; Claude Code and Codex only.
 - The model sees only the repo name, an `AGENTS.md` excerpt and the draft. Secrets in them are replaced by placeholders and restored locally on insert.
 - The rewriter runs in a private opencode config with every tool denied, with a throwaway data dir and in-memory database, deleted after each run. Providers whose keys live in opencode's `auth.json` will not authenticate there (Vertex ADC works). The redacted message is visible in the process list while the run lasts.
-- Enter re-reads the composer first and refuses if the draft changed.
+- Enter re-reads the composer first and refuses if the draft changed. Esc while inserting stops the sequence at its next step, and the overlay closes once it has stopped.
 - The rewrite is never submitted, and your clipboard is restored after the paste.
 - Drafts with pasted-content or image chips, or with a secret wrapped across lines, are refused. Secrets are matched by pattern, so an unusual format can slip through; check the preview warnings.
 - A cancelled run's throwaway dir is cleaned up by the next run.

@@ -23,6 +23,7 @@ import {
   removableTempDir,
   staleTempDirsCommand,
   pasteChips,
+  stripOneNewline,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -603,8 +604,8 @@ test("extractDraft returns raw rows and refuses pasted-content chips", () => {
 
 test("readComposer tells an empty composer from no composer", () => {
   assert.deepEqual(readComposer("claude", claude("❯ ")), { empty: true });
-  assert.deepEqual(readComposer("claude", claude('❯ Try "fix lint errors"')), { empty: true });
-  assert.deepEqual(readComposer("codex", codex("› Ask Codex to do anything")), { empty: true });
+  assert.deepEqual(readComposer("claude", claude('❯ Try "fix lint errors"')), { empty: true, placeholder: 'Try "fix lint errors"' });
+  assert.deepEqual(readComposer("codex", codex("› Ask Codex to do anything")), { empty: true, placeholder: "Ask Codex to do anything" });
   assert.equal(readComposer("claude", screen("just some output")), null);
   assert.equal(readComposer("codex", screen("just some output")), null);
 });
@@ -637,7 +638,7 @@ test("redactor takes a value after a newline, an unterminated quote and escaped 
   const cases = [
     ["password:\n  " + W, "password:\n  [[SECRET_1]]"],
     ['password="' + W, 'password="[[SECRET_1]]'],
-    ['password="' + W + " and more", 'password="[[SECRET_1]] and more'],
+
     ['token="abc\\"def" tail', 'token="[[SECRET_1]]" tail'],
     ['run --password "two words" now', 'run --password "[[SECRET_1]]" now'],
     ["run --token 'a b c d' now", "run --token '[[SECRET_1]]' now"],
@@ -697,10 +698,9 @@ test("rewriteWarnings counts only the secrets in the draft", () => {
 });
 
 test("staleTempDirsCommand builds the find argv", () => {
-  assert.deepEqual(staleTempDirsCommand("/tmp", "1000"), {
-    command: "find",
-    args: ["/tmp", "-maxdepth", "1", "-type", "d", "-name", "prompt-improver.??????", "-user", "1000", "-mmin", "+2", "-exec", "rm", "-rf", "--", "{}", "+"],
-  });
+  const argv = (ms) => ["/tmp", "-maxdepth", "1", "-type", "d", "-regextype", "posix-extended", "-regex", ".*/prompt-improver\\.[A-Za-z0-9]{6}", "-user", "1000", "-mmin", ms, "-exec", "rm", "-rf", "--", "{}", "+"];
+  assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 45000), { command: "find", args: argv("+2") });
+  assert.deepEqual(staleTempDirsCommand("/tmp", "1000", 300000), { command: "find", args: argv("+6") });
 });
 
 test("removableTempDir accepts an absolute mktemp-named path", () => {
@@ -709,4 +709,33 @@ test("removableTempDir accepts an absolute mktemp-named path", () => {
   assert.ok(!removableTempDir("/tmp/prompt-improver.aB3dE9\n"));
   assert.ok(!removableTempDir("/tmp/other.aB3dE9"));
   assert.ok(!removableTempDir(null));
+});
+
+// ---------------------------------------------------------------------------
+// Final pass
+// ---------------------------------------------------------------------------
+
+test("wrapsSecret sees a token split across three rows", () => {
+  const tok = "ghp_" + "a".repeat(36);
+  const three = extractDraft("claude", claude("❯ " + tok.slice(0, 7), "  " + tok.slice(7, 34), "  " + tok.slice(34)));
+  assert.ok(wrapsSecret(three));
+  const mixed = extractDraft("claude", claude("❯ " + tok + " and " + tok.slice(0, 7), "  " + tok.slice(7, 34), "  " + tok.slice(34)));
+  assert.ok(wrapsSecret(mixed));
+  assert.ok(!wrapsSecret(extractDraft("claude", claude("❯ one", "  two", "  three"))));
+});
+
+test("a chip wrapped over three rows is found", () => {
+  const draft = extractDraft("claude", claude("❯ see [Past", "  ed", "  Content 2000 chars]"));
+  assert.equal(draft.chips, true);
+});
+
+test("an unterminated quote takes the rest of the line only", () => {
+  assert.equal(createRedactor().redact('password="two words and more\nnext line'), 'password="[[SECRET_1]]\nnext line');
+});
+
+test("stripOneNewline removes exactly one trailing newline", () => {
+  assert.equal(stripOneNewline("/r\n"), "/r");
+  assert.equal(stripOneNewline("/r \n"), "/r ");
+  assert.equal(stripOneNewline("/r\n\n"), "/r\n");
+  assert.equal(stripOneNewline("/r"), "/r");
 });
