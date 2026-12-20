@@ -400,8 +400,7 @@ function stripCodeFence(text) {
 }
 
 export function parseRewrite(raw, draftLength) {
-  let text = sanitize(raw);
-  text = stripCodeFence(text);
+  const text = stripCodeFence(sanitize(raw));
   const openIdx = text.indexOf("<rewritten_prompt>");
   if (openIdx < 0) throw new Error("malformed: missing <rewritten_prompt> tag");
   if (text.indexOf("<rewritten_prompt>", openIdx + 1) >= 0) throw new Error("malformed: more than one <rewritten_prompt> block");

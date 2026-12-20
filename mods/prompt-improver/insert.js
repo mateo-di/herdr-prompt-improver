@@ -11,8 +11,6 @@ const PASTE_TRIES = 30;
 const HEAD_CHARS = 40;
 
 const failure = (message) => ({ ok: false, message });
-const norm = (s) => String(s).replace(/\s+/g, " ").trim();
-
 const strip = (s) => String(s).replace(/\s+/g, "");
 
 const WORD = /[\p{L}\p{N}_]{3,}/gu;
