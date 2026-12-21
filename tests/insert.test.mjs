@@ -360,3 +360,66 @@ test("a leftover paste chip is never ghost text", async () => {
   assert.equal((await insertRewrite(chip.deps, job)).ok, false);
   assert.ok(!chip.log.some(([n]) => n === "terminal.paste"));
 });
+
+// ---------------------------------------------------------------------------
+// OpenCode insertRewrite
+// ---------------------------------------------------------------------------
+
+const opencodeScreen = (...rows) => ({
+  code: 0,
+  stdout: JSON.stringify({
+    complete: true,
+    how: "screen",
+    text: [
+      "  ┃  earlier message",
+      "",
+      ...rows,
+      "  ┃  Build auto · Gemini 4 Neon Vertex",
+      "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      "     tab agents  ctrl+p commands",
+    ].join("\n"),
+  }),
+});
+
+const opencodeJob = { terminal: "t1", kind: "opencode", draft: DRAFT, prompt: "REWRITE" };
+
+test("opencode session view: clears draft, pastes short rewrite, confirms via head text, restores clipboard", async () => {
+  const before = opencodeScreen("  ┃  fix it", "  ┃  now");
+  const empty = opencodeScreen("  ┃");
+  const pasted = opencodeScreen("  ┃  REWRITE");
+  const { deps, state } = setup({ screens: [before, empty, empty, pasted] });
+  const r = await insertRewrite(deps, opencodeJob);
+  assert.deepEqual(r, { ok: true });
+  assert.equal(state.clipboard, "old");
+});
+
+test("opencode home view: clears to placeholder, confirms collapsed paste chip, restores clipboard", async () => {
+  const before = opencodeScreen("  ┃  fix it", "  ┃  now");
+  const placeholder = opencodeScreen('  ┃  Ask anything… "Fix broken tests"');
+  const collapsed = opencodeScreen("  ┃  [Pasted ~5 lines]");
+  const longPrompt = "line 1\nline 2\nline 3\nline 4\nline 5";
+  const { deps, state } = setup({ screens: [before, placeholder, placeholder, collapsed] });
+  const r = await insertRewrite(deps, { ...opencodeJob, prompt: longPrompt });
+  assert.deepEqual(r, { ok: true });
+  assert.equal(state.clipboard, "old");
+});
+
+test("opencode placeholder collision guard: draft containing home placeholder verbatim is not treated as cleared", async () => {
+  const placeholderText = 'Ask anything… "Fix broken tests"';
+  const text = `please ${placeholderText} now`;
+  const before = opencodeScreen(`  ┃  ${text}`);
+  const after = opencodeScreen(`  ┃  ${placeholderText}`);
+  const { deps, log } = setup({ screens: [before, after] });
+  const r = await insertRewrite(deps, { ...opencodeJob, draft: { text } });
+  assert.equal(r.ok, false);
+  assert.ok(!log.some(([n]) => n === "terminal.paste"));
+});
+
+test("opencode leftover [Pasted ~5 lines] chip is never treated as ghost text", async () => {
+  const before = opencodeScreen("  ┃  fix it", "  ┃  now");
+  const leftover = opencodeScreen("  ┃  [Pasted ~5 lines]");
+  const { deps, log } = setup({ screens: [before, leftover] });
+  const r = await insertRewrite(deps, opencodeJob);
+  assert.equal(r.ok, false);
+  assert.ok(!log.some(([n]) => n === "terminal.paste"));
+});

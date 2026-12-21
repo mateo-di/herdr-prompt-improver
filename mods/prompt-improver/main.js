@@ -1,4 +1,4 @@
-// Prompt improver: rewrites the focused Claude Code or Codex draft with opencode
+// Prompt improver: rewrites the focused Claude Code, Codex or OpenCode draft with opencode
 // (default) or an opted-in codex CLI, shows a preview, and inserts on Enter
 // without submitting. Esc leaves the draft untouched. Pure logic lives in
 // improver.js and insert.js; this mod never logs or writes the draft, AGENTS.md
@@ -144,7 +144,7 @@ export default class PromptImprover extends View {
     const agent = agents().find((a) => a.address === terminal);
     if (isRemote(terminal, f, agent)) return this.fail(cx, "Prompt improver works on local agents only.");
     const kind = agentKind(agent?.app) ?? agentKind(agent?.program?.key);
-    if (!kind) return this.fail(cx, "The focused terminal is not running Claude Code or Codex.");
+    if (!kind) return this.fail(cx, "The focused terminal is not running Claude Code, Codex or OpenCode.");
 
     const screen = await readScreen(cx, terminal);
     if (this.closed) return;

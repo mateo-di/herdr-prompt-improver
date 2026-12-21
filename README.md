@@ -1,6 +1,6 @@
 # herdr-prompt-improver
 
-A Herdr App overlay mod. It reads the draft in the focused Claude Code or Codex composer, rewrites it into a clear English prompt, and shows a preview. The default backend is opencode with Vertex; on a machine opted in, it can use the installed `codex` CLI with a ChatGPT subscription instead. Enter puts the rewrite into the same composer without submitting it. Esc cancels and leaves the draft untouched.
+A Herdr App overlay mod. It reads the draft in the focused Claude Code, Codex or OpenCode composer, rewrites it into a clear English prompt, and shows a preview. The default backend is opencode with Vertex; on a machine opted in, it can use the installed `codex` CLI with a ChatGPT subscription instead. Enter puts the rewrite into the same composer without submitting it. Esc cancels and leaves the draft untouched.
 
 ## Install
 
@@ -15,7 +15,7 @@ Symlink `mods/prompt-improver` into `~/.config/herdr-app/mods/`, or get it throu
 - Default backend: `opencode` on PATH with Vertex credentials. The model is a setting.
 - Vertex models need `vertex_project` and `vertex_location`, set in `mod.json`, falling back to opencode's google-vertex provider options in `~/.config/opencode/opencode.json`, or present in Herdr App's environment (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_VERTEX_LOCATION`).
 - Alternative backend, opt-in per machine: the `codex` CLI on PATH signed in with a ChatGPT subscription. No API key is used, and `~/.config/opencode/opencode.json` is not read.
-- Herdr App with local Claude Code or Codex agents.
+- Herdr App with local Claude Code, Codex or OpenCode agents.
 
 ## Settings
 
@@ -46,7 +46,7 @@ opencode/Vertex stays the default. To use the installed `codex` CLI instead, cre
 
 ## Safety
 
-- Local agents only; Claude Code and Codex only.
+- Local agents only; Claude Code, Codex and OpenCode only.
 - Secrets in the repo name, `AGENTS.md` and draft are replaced by placeholders and restored locally on insert. Secrets are matched by pattern, so an unusual format can slip through; check the preview warnings.
 - Default opencode backend: the redacted repo name, `AGENTS.md` excerpt and draft go to the configured Vertex model. The rewriter runs in a private opencode config with every tool denied, with a throwaway data dir and in-memory database, deleted after each run. Providers whose keys live in opencode's `auth.json` will not authenticate there (Vertex ADC works).
 - Opt-in codex backend: the redacted repo/AGENTS.md/draft message goes to the installed `codex` CLI as the user prompt and the rewriter body as developer instructions. Codex also receives its normal system context and is subject to the Codex CLI and ChatGPT account's own logging, telemetry and provider handling; `--ephemeral` only avoids session persistence, not all logging. The mod disables Codex tool features and refuses unexpected tool items, but the event parser does not guarantee the model had no tool access. The mod does not read or copy auth files; before exec it requires `codex login status` to show ChatGPT, with `forced_login_method="chatgpt"` and unset API/identity env.

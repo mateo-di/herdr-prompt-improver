@@ -78,10 +78,11 @@ const pick = (d) => d && { text: d.text, lines: d.lines };
 // agentKind
 // ---------------------------------------------------------------------------
 
-test("agentKind maps claude/claude-code to claude and codex to codex", () => {
+test("agentKind maps claude/claude-code to claude, codex to codex, and opencode to opencode", () => {
   assert.equal(agentKind("claude"), "claude");
   assert.equal(agentKind("claude-code"), "claude");
   assert.equal(agentKind("codex"), "codex");
+  assert.equal(agentKind("opencode"), "opencode");
   assert.equal(agentKind("cursor"), null);
   assert.equal(agentKind(undefined), null);
 });
@@ -917,6 +918,160 @@ test("'paste again to expand' only counts as a whole footer row", () => {
   const read = (footer) => readComposer("claude", { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text: ["out", rule, "❯ hello", rule, ...footer].join("\n") }) });
   assert.equal(read(["  Here is why it says paste again to expand."]), null);
   assert.equal(read(["  Sonnet 5.5", "  paste again to expand"]).text, "hello");
+});
+
+// ---------------------------------------------------------------------------
+// OpenCode composer
+// ---------------------------------------------------------------------------
+
+const opencodeSession = (...lines) => screen(
+  ...lines,
+  "  ┃  Build auto · Gemini 4 Neon Vertex",
+  "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+  "     tab agents  ctrl+p commands",
+);
+
+const opencodeHome = (...lines) => screen(
+  "            █▀▀█ █▀▀█ █▀▀ █▀▀▄",
+  "",
+  ...lines,
+  "  ┃  Build auto · Gemini 4 Neon Vertex · xhigh",
+  "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+  "     ctrl+t variants  tab agents  ctrl+p commands",
+  "  ~/vscode/herdr-prompt-improver",
+);
+
+test("extractDraft reads OpenCode single-line drafts in session and home views", () => {
+  const session = extractDraft("opencode", opencodeSession("  ┃  glass draft"));
+  assert.deepEqual(pick(session), { text: "glass draft", lines: 1 });
+  const home = extractDraft("opencode", opencodeHome("  ┃  home draft"));
+  assert.deepEqual(pick(home), { text: "home draft", lines: 1 });
+});
+
+test("extractDraft reads OpenCode multi-line drafts including blank ┃ separator rows", () => {
+  const draft = extractDraft("opencode", opencodeSession(
+    "  ┃  first paragraph",
+    "  ┃",
+    "  ┃  second paragraph",
+  ));
+  assert.equal(draft.text, "first paragraph second paragraph");
+  assert.equal(draft.lines, 2);
+  assert.equal(draft.rows.length, 3);
+  assert.deepEqual(draft.parts, ["first paragraph", "second paragraph"]);
+  assert.equal(draft.chips, false);
+});
+
+test("readComposer and extractDraft handle empty OpenCode session and home placeholders", () => {
+  assert.deepEqual(readComposer("opencode", opencodeSession("  ┃")), { empty: true });
+  assert.equal(extractDraft("opencode", opencodeSession("  ┃")), null);
+
+  for (const placeholder of [
+    'Ask anything… "Fix broken tests"',
+    "Ask anything...",
+    'Ask anything… "Fix a…',
+    "Ask anything, / for commands, @ for context…",
+  ]) {
+    const view = opencodeHome(`  ┃  ${placeholder}`);
+    assert.deepEqual(readComposer("opencode", view), { empty: true, placeholder }, placeholder);
+    assert.equal(extractDraft("opencode", view), null, placeholder);
+  }
+});
+
+test("extractDraft does not mistake a real draft starting with Ask anything... for a placeholder", () => {
+  const draft = extractDraft("opencode", opencodeHome("  ┃  Ask anything... why does X fail?"));
+  assert.deepEqual(pick(draft), { text: "Ask anything... why does X fail?", lines: 1 });
+});
+
+test("OpenCode earlier sent messages above a blank line or at another column do not bleed into the composer", () => {
+  const withBlank = screen(
+    "  ┃  earlier sent message",
+    "  ┃  second line of earlier message",
+    "",
+    "  ┃  current draft",
+    "  ┃  Build auto · Gemini 4 Neon Vertex",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "     tab agents  ctrl+p commands",
+  );
+  assert.deepEqual(pick(extractDraft("opencode", withBlank)), { text: "current draft", lines: 1 });
+
+  const otherCol = screen(
+    "┃  quote at column 0",
+    "  ┃  current draft",
+    "  ┃  Build auto · Gemini 4 Neon Vertex",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "     tab agents  ctrl+p commands",
+  );
+  assert.deepEqual(pick(extractDraft("opencode", otherCol)), { text: "current draft", lines: 1 });
+});
+
+test("readComposer rejects invalid OpenCode layouts", () => {
+  // Transcript-only bar without footer
+  assert.equal(readComposer("opencode", screen("  ┃  hello", "  ┃  Build auto · Gemini", "  ╹▀▀▀▀▀▀▀▀")), null);
+
+  // More than 3 non-empty lines below bar
+  assert.equal(readComposer("opencode", screen(
+    "  ┃  hello",
+    "  ┃  Build auto · Gemini 4 Neon Vertex",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "     ctrl+p commands",
+    "  extra 1",
+    "  extra 2",
+    "  extra 3",
+  )), null);
+
+  // Wrong footer
+  assert.equal(readComposer("opencode", screen(
+    "  ┃  hello",
+    "  ┃  Build auto · Gemini 4 Neon Vertex",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "     ? for shortcuts",
+  )), null);
+
+  // Shell mode (no · separator on last ┃ row)
+  assert.equal(readComposer("opencode", screen(
+    "  ┃  ls -la",
+    "  ┃  Shell",
+    "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    "     ctrl+p commands",
+  )), null);
+});
+
+test("OpenCode paste and attachment chips are detected while markdown near-misses are ignored", () => {
+  for (const [text, chip] of [
+    ["check [Pasted ~5 lines] please", "[Pasted ~5 lines]"],
+    ["see [Image 1]", "[Image 1]"],
+    ["read [PDF 1]", "[PDF 1]"],
+    ["watch [Video 1]", "[Video 1]"],
+    ["fix [SVG: icon.svg]", "[SVG: icon.svg]"],
+  ]) {
+    const draft = extractDraft("opencode", opencodeSession(`  ┃  ${text}`));
+    assert.equal(draft.chips, true, text);
+    assert.deepEqual(pasteChips(draft.text), [chip], text);
+  }
+
+  // Row-split paste chip is caught by hasPasteChip (draft.chips)
+  const split = extractDraft("opencode", opencodeSession("  ┃  see [Past", "  ┃  ed ~12 lines]"));
+  assert.equal(split.chips, true);
+
+  // Markdown near-misses must not match
+  for (const text of [
+    "see [ImageMagick](url)",
+    "see [PDF spec](url)",
+    "see [Video guide](url)",
+  ]) {
+    const draft = extractDraft("opencode", opencodeSession(`  ┃  ${text}`));
+    assert.equal(draft.chips, false, text);
+    assert.deepEqual(pasteChips(draft.text), [], text);
+  }
+});
+
+test("clearKeys supports opencode", () => {
+  assert.deepEqual(clearKeys("opencode", 0), ["ctrl-e", "ctrl-u", "backspace", "delete"]);
+  assert.deepEqual(clearKeys("opencode", 2), [
+    "ctrl-e", "ctrl-u", "backspace", "delete",
+    "ctrl-e", "ctrl-u", "backspace", "delete",
+    "ctrl-e", "ctrl-u", "backspace", "delete",
+  ]);
 });
 
 // Opt-in codex backend and codex exec parsing.

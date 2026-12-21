@@ -14,6 +14,10 @@ const CODEX_FOOTER = /(?:\? for shortcuts|← for agents|tab to queue message|co
 const CODEX_MODEL_LINE = /^\s*(?:gpt-[\w.-]+|codex[\w.-]*|o[134](?:-[\w.-]+)?)\b.*\s·\s/i;
 const CLAUDE_PROMPT_RULE = /^\s*❯(?:\s+|$)/;
 const CODEX_PROMPT_RULE = /^\s*›(?:\s+|$)/;
+const OPENCODE_BAR = /^\s*╹▀{2,}\s*$/;
+const OPENCODE_FOOTER = /ctrl\+p\s+commands/i;
+const OPENCODE_MODEL_LINE = /^\s*┃\s+\S.*\s·\s+\S/;
+const OPENCODE_PLACEHOLDER = /^Ask anything(?:(?:\.\.\.|…)(?:\s+"[^"]*"?)?|,\s+\/ for commands, @ for context(?:\.\.\.|…))$/i;
 const CODEX_PLACEHOLDERS = new Set([
   "ask codex to do anything",
   "ask a follow-up question",
@@ -65,24 +69,44 @@ function codexComposer(lines) {
   return { promptAt: c.prompt, endAt: end, parts: c.parts };
 }
 
+function opencodeComposer(lines) {
+  const bar = lines.findLastIndex((line) => OPENCODE_BAR.test(line));
+  if (bar < 0) return null;
+  const below = lines.slice(bar + 1).filter((line) => line.trim());
+  if (below.length > 3 || !below.some((line) => OPENCODE_FOOTER.test(line))) return null;
+  const column = lines[bar].indexOf("╹");
+  let start = bar - 1;
+  while (start >= 0 && /^\s*┃/.test(lines[start]) && lines[start].indexOf("┃") === column) start--;
+  const blockStart = start + 1;
+  const block = lines.slice(blockStart, bar);
+  if (block.length < 1 || !OPENCODE_MODEL_LINE.test(block[block.length - 1])) return null;
+  const parts = block
+    .slice(0, -1)
+    .map((line) => line.replace(/^\s*┃/, "").trim())
+    .filter(Boolean);
+  return { promptAt: blockStart, endAt: bar - 1, parts };
+}
+
 const EMPTY_PLACEHOLDER = {
   claude: (text) => /^try "[^"]+"$/i.test(text),
   codex: (text) => CODEX_PLACEHOLDERS.has(text.toLowerCase()),
+  opencode: (text) => OPENCODE_PLACEHOLDER.test(text),
 };
 
 // Pasted text and images show as chips whose content is not on the screen.
-const PASTE_CHIP = /\[(?:\.\.\.)?(?:Pasted text #\d+|Truncated text #\d+|Pasted Content|Image #\d+)[^\]]*\]?/gi;
+const PASTE_CHIP = /\[(?:\.\.\.)?(?:Pasted text #\d+|Truncated text #\d+|Pasted Content|Pasted ~\d+\s+lines?|(?:Image(?:\s+#?|#)|(?:PDF|Video)\s+)\d+|SVG:\s*[^\]]+)[^\]]*\]?/gi;
 export const pasteChips = (text) => String(text).match(PASTE_CHIP) ?? [];
 // A chip whose label is split across rows, e.g. "[Past" / "ed Content 2000
 // chars]", is invisible to pasteChips, so chips are also detected on the text
 // with all whitespace removed.
 // The number is required, so markdown such as "[ImageMagick](url)" is not a chip.
-const PASTED_LABEL = /\[(?:\.\.\.)?(?:Pastedtext#\d|Truncatedtext#\d|PastedContent\d|Image#\d)/i;
+const PASTED_LABEL = /\[(?:\.\.\.)?(?:Pastedtext#\d|Truncatedtext#\d|PastedContent\d|Pasted~\d|Image#?\d|(?:PDF|Video)\d|SVG:)/i;
 export const hasPasteChip = (text) => PASTED_LABEL.test(String(text ?? "").replace(/\s+/g, ""));
 
 export function agentKind(app) {
   if (app === "claude" || app === "claude-code") return "claude";
   if (app === "codex") return "codex";
+  if (app === "opencode") return "opencode";
   return null;
 }
 
@@ -102,13 +126,24 @@ export function readComposer(kind, result) {
   }
   if (screen?.how !== "screen" || screen.complete !== true || typeof screen.text !== "string") return null;
   const all = screen.text.split(/\r?\n/);
-  const tail = [];
-  all.forEach((line, i) => {
-    if (line.trim()) tail.push({ line, i });
-  });
-  const kept = tail.slice(-45);
-  const c = (k === "claude" ? claudeComposer : codexComposer)(kept.map((r) => r.line));
-  if (!c) return null;
+  let c;
+  let rows;
+  if (k === "opencode") {
+    const lastNonEmpty = all.findLastIndex((line) => line.trim());
+    const keptLines = all.slice(Math.max(0, lastNonEmpty + 1 - 60), lastNonEmpty + 1);
+    c = opencodeComposer(keptLines);
+    if (!c) return null;
+    rows = keptLines.slice(c.promptAt, c.endAt);
+  } else {
+    const tail = [];
+    all.forEach((line, i) => {
+      if (line.trim()) tail.push({ line, i });
+    });
+    const kept = tail.slice(-45);
+    c = (k === "claude" ? claudeComposer : codexComposer)(kept.map((r) => r.line));
+    if (!c) return null;
+    rows = all.slice(kept[c.promptAt].i, kept[c.endAt].i);
+  }
   const text = c.parts.join(" ");
   if (text === "") return { empty: true };
   // An empty composer that shows a known placeholder is still empty, but the
@@ -117,7 +152,7 @@ export function readComposer(kind, result) {
   return {
     text,
     lines: c.parts.length,
-    rows: all.slice(kept[c.promptAt].i, kept[c.endAt].i),
+    rows,
     parts: c.parts,
     chips: hasPasteChip(text),
   };
@@ -560,7 +595,7 @@ export function rewriteWarnings({ redactedDraft, redactedAgents, prompt }) {
 // navigation: at each row, to its end, to its start, a backspace joining the row
 // above and a delete joining the row below.
 export function clearKeys(kind, rows) {
-  if (kind !== "claude" && kind !== "codex") throw new Error(`unknown agent kind: ${kind}`);
+  if (kind !== "claude" && kind !== "codex" && kind !== "opencode") throw new Error(`unknown agent kind: ${kind}`);
   const keys = [];
   for (let i = 0; i < rows + 1; i++) {
     keys.push("ctrl-e", "ctrl-u", "backspace", "delete");
