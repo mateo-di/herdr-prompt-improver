@@ -19,6 +19,7 @@ import {
   readAgentsMd,
   unknownPlaceholders,
   rewriteWarnings,
+  tempDirArgs,
   isPrivateTempDir,
   removableTempDir,
   staleTempDirsCommand,
@@ -592,6 +593,14 @@ test("opencodeCommand needs a data dir and ignores env names it already sets", (
   assert.throws(() => opencodeCommand({ rewriterDir: "/r", model: "m", message: "x" }), TypeError);
   const { args } = opencodeCommand({ rewriterDir: "/r", dataDir: "/d", model: "m", message: "x", env: { XDG_DATA_HOME: "/evil" } });
   assert.deepEqual(args.filter((a) => a.startsWith("XDG_DATA_HOME=")), ["XDG_DATA_HOME=/d"]);
+});
+
+test("mktemp -t takes a prefix on macOS and a template on Linux", () => {
+  for (const os of ["darwin", "macos"]) {
+    assert.deepEqual(tempDirArgs(os), ["-d", "-t", "prompt-improver"]);
+  }
+  assert.deepEqual(tempDirArgs("linux"), ["-d", "-t", "prompt-improver.XXXXXXXXXX"]);
+  assert.ok(!isPrivateTempDir("/tmp/prompt-improver.XXXXXXXXXX.aB3dE9xYz1"));
 });
 
 test("isPrivateTempDir only accepts mktemp-shaped paths", () => {
