@@ -14,6 +14,7 @@ import {
   parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
   staleTempDirsCommand, stripOneNewline, opencodeCommand, resolveOpencodeBin, stderrNote, validOpencodeSetting,
   vertexFromOpencodeConfig, parseBackendConfig, rewriteInstructions, codexCommand, parseCodex,
+  codexLoginStatusCommand, codexLoginStatusOk,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
@@ -255,6 +256,15 @@ export default class PromptImprover extends View {
       }
       tmp = path;
       await this.removeStaleDirs(tmp, settings.timeout_ms);
+      if (backend === "codex") {
+        const statusCmd = codexLoginStatusCommand({ bin: "codex" });
+        const status = await exec(statusCmd.command, statusCmd.args, { cwd: tmp, timeout: 5000 });
+        if (!codexLoginStatusOk(status)) {
+          return {
+            error: `codex is not logged in with a ChatGPT subscription. Log in to codex with ChatGPT, or remove ${appHome()}/prompt-improver.json to use opencode.`,
+          };
+        }
+      }
       const { command, args } = await prepare(tmp);
       const r = await exec(command, args, { cwd: tmp, timeout: settings.timeout_ms });
       if (r.code === 0) return { stdout: r.stdout };

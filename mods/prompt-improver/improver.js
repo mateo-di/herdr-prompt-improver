@@ -679,38 +679,71 @@ export function rewriteInstructions(markdown) {
   return out;
 }
 
-// Installed codex exec with API-key env and user config ignored, ChatGPT login
-// forced and tools disabled. The prompt is one argv item after `--`.
+// Environment sanitization shared by the codex login-status check and exec.
+const CODEX_UNSET_ENV = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENAI_ACCESS_TOKEN",
+  "OPENAI_BASE_URL",
+  "CODEX_ACCESS_TOKEN",
+  "OPENAI_IDENTITY_TOKEN_FILE",
+  "OPENAI_IDENTITY_TOKEN_SOURCE",
+  "OPENAI_FEDERATION_RULE_ID",
+  "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+];
+
+function codexEnvCommand(bin, rest) {
+  const args = [];
+  for (const name of CODEX_UNSET_ENV) args.push("-u", name);
+  args.push(bin, ...rest);
+  return { command: "env", args };
+}
+
+// Installed codex login status with the same sanitized env, no forced login.
+export function codexLoginStatusCommand({ bin = "codex" } = {}) {
+  return codexEnvCommand(bin, ["login", "status"]);
+}
+
+// Success only on exit 0 with the exact sanitized line in stdout or stderr.
+export function codexLoginStatusOk(result) {
+  if (!result || result.code !== 0) return false;
+  for (const stream of [result.stdout, result.stderr]) {
+    if (typeof stream !== "string") continue;
+    const lines = sanitize(stream).split("\n").map((line) => line.trim());
+    if (lines.includes("Logged in using ChatGPT")) return true;
+  }
+  return false;
+}
+
+// Installed codex exec with API-key/identity env and user config ignored, ChatGPT
+// login forced and tools disabled. The prompt is one argv item after `--`.
 export function codexCommand({ bin = "codex", message, instructions }) {
   if (typeof message !== "string" || message.trim() === "") throw new TypeError("message is required");
   if (typeof instructions !== "string" || instructions.trim() === "") throw new TypeError("instructions are required");
-  const config = [
-    'model_reasoning_effort="low"',
-    'forced_login_method="chatgpt"',
-    `developer_instructions=${JSON.stringify(instructions)}`,
-    'web_search="disabled"',
-    "project_doc_max_bytes=0",
-  ];
-  const args = [];
-  for (const name of ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN", "OPENAI_BASE_URL"]) {
-    args.push("-u", name);
-  }
-  args.push(
-    bin, "exec",
+  const rest = [
+    "exec",
     "--ignore-user-config",
     "--ephemeral",
     "--no-subagents",
     "--sandbox", "read-only",
     "--skip-git-repo-check",
-  );
-  for (const c of config) args.push("-c", c);
+  ];
+  for (const c of [
+    'model_reasoning_effort="low"',
+    'forced_login_method="chatgpt"',
+    `developer_instructions=${JSON.stringify(instructions)}`,
+    'web_search="disabled"',
+    "project_doc_max_bytes=0",
+  ]) {
+    rest.push("-c", c);
+  }
   for (const feature of [
     "shell_tool", "apps", "browser_use", "computer_use", "plugins", "hooks", "image_generation",
   ]) {
-    args.push("--disable", feature);
+    rest.push("--disable", feature);
   }
-  args.push("--json", "--", message);
-  return { command: "env", args };
+  rest.push("--json", "--", message);
+  return codexEnvCommand(bin, rest);
 }
 
 // Final agent_message only after turn.completed; errors never echo stream text.

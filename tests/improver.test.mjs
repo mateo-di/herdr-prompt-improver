@@ -32,6 +32,8 @@ import {
   rewriteInstructions,
   codexCommand,
   parseCodex,
+  codexLoginStatusCommand,
+  codexLoginStatusOk,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -992,6 +994,61 @@ test("codexCommand needs a message and trusted instructions", () => {
   const custom = codexCommand({ bin: "/opt/codex", message: "--flag-like", instructions: "y" });
   assert.ok(custom.args.includes("/opt/codex"));
   assert.deepEqual(custom.args.slice(-2), ["--", "--flag-like"]);
+});
+
+const CODEX_UNSET_ENV = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENAI_ACCESS_TOKEN",
+  "OPENAI_BASE_URL",
+  "CODEX_ACCESS_TOKEN",
+  "OPENAI_IDENTITY_TOKEN_FILE",
+  "OPENAI_IDENTITY_TOKEN_SOURCE",
+  "OPENAI_FEDERATION_RULE_ID",
+  "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+];
+
+const codexUnsetNames = (args) => {
+  const names = [];
+  for (let i = 0; args[i] === "-u"; i += 2) names.push(args[i + 1]);
+  return names;
+};
+
+test("codex login status and exec share env sanitization", () => {
+  const exec = codexCommand({ message: "m", instructions: "i" });
+  const status = codexLoginStatusCommand();
+  assert.equal(status.command, "env");
+  assert.deepEqual(codexUnsetNames(exec.args), CODEX_UNSET_ENV);
+  assert.deepEqual(codexUnsetNames(status.args), CODEX_UNSET_ENV);
+  assert.deepEqual(status.args.slice(0, status.args.indexOf("codex")), exec.args.slice(0, exec.args.indexOf("codex")));
+  assert.deepEqual(status.args.slice(-2), ["login", "status"]);
+  assert.ok(!status.args.includes("--ignore-user-config"));
+  assert.ok(!status.args.some((a) => a.includes("forced_login_method")));
+  assert.equal(status.args.at(-3), "codex");
+  const custom = codexLoginStatusCommand({ bin: "/opt/codex" });
+  assert.equal(custom.args.at(-3), "/opt/codex");
+});
+
+test("codexLoginStatusOk requires exit 0 and the exact sanitized ChatGPT line", () => {
+  const line = "Logged in using ChatGPT";
+  assert.ok(codexLoginStatusOk({ code: 0, stdout: line + "\n", stderr: "" }));
+  assert.ok(codexLoginStatusOk({ code: 0, stdout: "", stderr: "\x1b[32m" + line + "\x1b[0m\r\n" }));
+  assert.ok(codexLoginStatusOk({ code: 0, stderr: "  " + line + "  \n" }));
+  for (const result of [
+    { code: 1, stdout: line + "\n", stderr: "" },
+    { code: null, stdout: line, stderr: "" },
+    { code: 0, stdout: "Logged in using an API key\n", stderr: "" },
+    { code: 0, stdout: "Not logged in\n", stderr: "" },
+    { code: 0, stdout: "Logged in using ChatGPT Plus\n", stderr: "" },
+    { code: 0, stdout: "Note: " + line + "\n", stderr: "" },
+    { code: 0, stdout: line + " now\n", stderr: "" },
+    { code: 0, stdout: "", stderr: "" },
+    null,
+    undefined,
+    {},
+  ]) {
+    assert.equal(codexLoginStatusOk(result), false, JSON.stringify(result));
+  }
 });
 
 test("parseCodex returns the last accepted agent_message only after turn.completed", () => {
