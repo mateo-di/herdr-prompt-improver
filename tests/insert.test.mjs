@@ -423,3 +423,93 @@ test("opencode leftover [Pasted ~5 lines] chip is never treated as ghost text", 
   assert.equal(r.ok, false);
   assert.ok(!log.some(([n]) => n === "terminal.paste"));
 });
+
+test("waits for a delayed clipboard write to become readable before pasting", async () => {
+  const { deps, log, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+  let written = false;
+  let polls = 0;
+  const origWrite = deps.writeClipboard;
+  deps.writeClipboard = (t) => {
+    if (t === "REWRITE") written = true;
+    origWrite(t);
+  };
+  deps.readClipboard = () => {
+    state.events.push("readClip");
+    if (!written) return "old";
+    polls++;
+    return polls >= 2 ? state.clipboard : "old";
+  };
+  deps.sleep = async (ms) => {
+    state.events.push(`sleep:${ms}`);
+  };
+  const r = await insertRewrite(deps, job);
+  assert.deepEqual(r, { ok: true });
+  assert.equal(polls, 2);
+  assert.equal(state.clipboard, "old");
+  const clipIdx = state.events.indexOf("clip");
+  const pasteIdx = state.events.indexOf("terminal.paste");
+  assert.deepEqual(state.events.slice(clipIdx + 1, pasteIdx), ["sleep:80", "readClip", "sleep:80", "readClip", "focused"]);
+  assert.ok(log.some(([n]) => n === "terminal.paste"));
+});
+
+test("refuses to paste when the clipboard never reflects the rewrite", async () => {
+  const plain = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ REWRITE")] });
+  let plainPolls = 0;
+  plain.deps.readClipboard = () => {
+    if (plain.log.some(([n]) => n === "clip")) plainPolls++;
+    return "old";
+  };
+  const r1 = await insertRewrite(plain.deps, job);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.message, "Could not update the clipboard. Nothing was pasted.");
+  assert.equal(plainPolls, 10);
+  assert.ok(!plain.log.some(([n]) => n === "terminal.paste"));
+
+  const secret = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ use SECRETVALUE")] });
+  let secretPolls = 0;
+  secret.deps.readClipboard = () => {
+    if (secret.log.some(([n]) => n === "clip")) secretPolls++;
+    return "old";
+  };
+  const r2 = await insertRewrite(secret.deps, { ...job, prompt: "use SECRETVALUE", hasSecrets: true });
+  assert.equal(r2.ok, false);
+  assert.match(r2.message, /Could not update the clipboard\. Nothing was pasted\./);
+  assert.match(r2.message, /holds secrets/);
+  assert.equal(secretPolls, 10);
+  assert.ok(!secret.log.some(([n]) => n === "terminal.paste"));
+  assert.equal(secret.state.clipboard, "old");
+});
+
+test("Esc during the clipboard flush wait aborts before pasting and restores secrets", async () => {
+  const secret = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ use SECRETVALUE")] });
+  let abortNow = false;
+  const origWrite = secret.deps.writeClipboard;
+  secret.deps.writeClipboard = (t) => {
+    origWrite(t);
+    if (t === "use SECRETVALUE") abortNow = true;
+  };
+  secret.deps.aborted = () => abortNow;
+  const r = await insertRewrite(secret.deps, { ...job, prompt: "use SECRETVALUE", hasSecrets: true });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /^Cancelled\./);
+  assert.ok(!secret.log.some(([n]) => n === "terminal.paste"));
+  assert.equal(secret.state.clipboard, "old");
+
+  const mid = setup({ screens: [draftScreen, emptyScreen, emptyScreen, claudeScreen("❯ use SECRETVALUE")] });
+  let ticks = 0;
+  let midAbort = false;
+  mid.deps.readClipboard = () => {
+    if (mid.log.some(([n]) => n === "clip")) {
+      ticks++;
+      if (ticks === 1) midAbort = true;
+    }
+    return "old";
+  };
+  mid.deps.aborted = () => midAbort;
+  const r2 = await insertRewrite(mid.deps, { ...job, prompt: "use SECRETVALUE", hasSecrets: true });
+  assert.equal(r2.ok, false);
+  assert.match(r2.message, /^Cancelled\./);
+  assert.ok(!mid.log.some(([n]) => n === "terminal.paste"));
+  assert.equal(mid.state.clipboard, "old");
+  assert.equal(ticks, 1);
+});
