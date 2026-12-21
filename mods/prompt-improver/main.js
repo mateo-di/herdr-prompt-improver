@@ -1,4 +1,4 @@
-// Prompt improver: rewrites the draft in the focused Claude Code or Codex composer
+// Prompt improver: rewrites the draft in the focused Claude Code, Codex or OpenCode composer
 // into a clear English prompt with opencode, shows a preview, and on Enter puts it
 // back into that composer without submitting. Esc leaves the draft untouched.
 // Pure logic lives in improver.js and insert.js; this file is the overlay and the
@@ -124,7 +124,7 @@ export default class PromptImprover extends View {
     const agent = agents().find((a) => a.address === terminal);
     if (isRemote(terminal, f, agent)) return this.fail(cx, "Prompt improver works on local agents only.");
     const kind = agentKind(agent?.app) ?? agentKind(agent?.program?.key);
-    if (!kind) return this.fail(cx, "The focused terminal is not running Claude Code or Codex.");
+    if (!kind) return this.fail(cx, "The focused terminal is not running Claude Code, Codex or OpenCode.");
 
     const screen = await readScreen(cx, terminal);
     if (this.closed) return;

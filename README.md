@@ -1,6 +1,6 @@
 # herdr-prompt-improver
 
-A Herdr App overlay mod. It reads the draft in the focused Claude Code or Codex composer, rewrites it into a clear English prompt with opencode, and shows a preview. Enter puts the rewrite into the same composer without submitting it. Esc cancels and leaves the draft untouched.
+A Herdr App overlay mod. It reads the draft in the focused Claude Code, Codex or OpenCode composer, rewrites it into a clear English prompt with opencode, and shows a preview. Enter puts the rewrite into the same composer without submitting it. Esc cancels and leaves the draft untouched.
 
 ## Install
 
@@ -14,7 +14,7 @@ Symlink `mods/prompt-improver` into `~/.config/herdr-app/mods/`, or get it throu
 
 - `opencode` on PATH with Vertex credentials. The model is a setting.
 - Vertex models need `vertex_project` and `vertex_location`, set in `mod.json`, falling back to opencode's google-vertex provider options in `~/.config/opencode/opencode.json`, or present in Herdr App's environment (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_VERTEX_LOCATION`).
-- Herdr App with local Claude Code or Codex agents.
+- Herdr App with local Claude Code, Codex or OpenCode agents.
 
 ## Settings
 
@@ -29,7 +29,7 @@ In `mods/prompt-improver/mod.json`, under `settings`:
 
 ## Safety
 
-- Local agents only; Claude Code and Codex only.
+- Local agents only; Claude Code, Codex and OpenCode only.
 - The model sees only the repo name, an `AGENTS.md` excerpt and the draft. Secrets in them are replaced by placeholders and restored locally on insert.
 - The rewriter runs in a private opencode config with every tool denied, with a throwaway data dir and in-memory database, deleted after each run. Providers whose keys live in opencode's `auth.json` will not authenticate there (Vertex ADC works). The redacted message is visible in the process list while the run lasts.
 - Enter re-reads the composer first and refuses if the draft changed. Esc while inserting stops before the paste, and the overlay closes once it has stopped. If the draft was already cleared, the overlay says so, and the rewrite is left on the clipboard unless it holds secrets.
