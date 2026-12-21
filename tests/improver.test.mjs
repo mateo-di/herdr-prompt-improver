@@ -28,6 +28,10 @@ import {
   stderrNote,
   validOpencodeSetting,
   vertexFromOpencodeConfig,
+  parseBackendConfig,
+  rewriteInstructions,
+  codexCommand,
+  parseCodex,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -911,4 +915,143 @@ test("'paste again to expand' only counts as a whole footer row", () => {
   const read = (footer) => readComposer("claude", { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text: ["out", rule, "❯ hello", rule, ...footer].join("\n") }) });
   assert.equal(read(["  Here is why it says paste again to expand."]), null);
   assert.equal(read(["  Sonnet 5.5", "  paste again to expand"]).text, "hello");
+});
+
+// Opt-in codex backend and codex exec parsing.
+
+test("parseBackendConfig defaults to opencode when the config file is missing", () => {
+  assert.equal(parseBackendConfig(null), "opencode");
+  assert.equal(parseBackendConfig(undefined), "opencode");
+});
+
+test("parseBackendConfig selects codex only on explicit opt-in and validates the file", () => {
+  assert.equal(parseBackendConfig('{"backend":"codex"}'), "codex");
+  assert.equal(parseBackendConfig(' { "backend": "opencode" } '), "opencode");
+  for (const bad of [
+    "",
+    "{not json",
+    "null",
+    "[]",
+    '"codex"',
+    "{}",
+    '{"backend":"openai"}',
+    '{"backend":"chatgpt"}',
+    '{"backend":true}',
+    '{"backend":"codex","extra":1}',
+    '{"backend":"codex"',
+  ]) {
+    assert.throws(() => parseBackendConfig(bad), /prompt-improver\.json/, bad);
+  }
+});
+
+test("rewriteInstructions returns only the body after the front matter", () => {
+  const file = "---\ndescription: test\npermissions:\n  - {action: '*', resource: '*', effect: deny}\n---\n\nYou are strict.\nCopy literals.\n";
+  assert.equal(rewriteInstructions(file), "You are strict.\nCopy literals.");
+  assert.equal(rewriteInstructions("---\r\ndescription: x\r\n---\r\nBody\r\n"), "Body");
+  assert.equal(rewriteInstructions("Plain body"), "Plain body");
+  for (const bad of [null, undefined, "", "   ", "---\ndescription: x\n", "---\n---\n"]) {
+    assert.throws(() => rewriteInstructions(bad), /instructions/);
+  }
+});
+
+test("codexCommand enforces ChatGPT login, isolates env and disables tools", () => {
+  const instructions = 'Trusted "instructions"\nline 2';
+  const message = 'line one\n<draft>do not interpolate $(rm) `x`; echo "draft"</draft>';
+  const { command, args } = codexCommand({ message, instructions });
+  assert.equal(command, "env");
+  for (const name of ["OPENAI_API_KEY", "CODEX_API_KEY"]) {
+    assert.ok(args.some((a, j) => a === "-u" && args[j + 1] === name), name);
+  }
+  assert.ok(!args.some((a) => /^(?:OPENAI_API_KEY|CODEX_API_KEY)=/.test(a)));
+  const bin = args.indexOf("codex");
+  assert.ok(bin > 0);
+  assert.equal(args[bin + 1], "exec");
+  for (const flag of ["--ignore-user-config", "--ephemeral", "--no-subagents", "--skip-git-repo-check", "--json"]) {
+    assert.ok(args.includes(flag), flag);
+  }
+  assert.deepEqual(args.slice(args.indexOf("--sandbox"), args.indexOf("--sandbox") + 2), ["--sandbox", "read-only"]);
+  assert.deepEqual(args.slice(-3), ["--json", "--", message]);
+  assert.equal(args.filter((a) => a === message).length, 1);
+  const configs = args.flatMap((a, i) => (a === "-c" ? [args[i + 1]] : []));
+  assert.ok(configs.includes('model_reasoning_effort="low"'));
+  assert.ok(configs.includes('forced_login_method="chatgpt"'));
+  assert.ok(configs.includes('web_search="disabled"'));
+  assert.ok(configs.includes("project_doc_max_bytes=0"));
+  const dev = configs.find((c) => c.startsWith("developer_instructions="));
+  assert.equal(JSON.parse(dev.slice("developer_instructions=".length)), instructions);
+  const disabled = args.flatMap((a, i) => (a === "--disable" ? [args[i + 1]] : []));
+  for (const feature of ["shell_tool", "apps", "browser_use", "computer_use", "plugins", "hooks", "image_generation"]) {
+    assert.ok(disabled.includes(feature), feature);
+  }
+});
+
+test("codexCommand needs a message and trusted instructions", () => {
+  assert.throws(() => codexCommand({ message: "", instructions: "x" }), TypeError);
+  assert.throws(() => codexCommand({ message: "x", instructions: "" }), TypeError);
+  assert.throws(() => codexCommand({ message: "x" }), TypeError);
+  const custom = codexCommand({ bin: "/opt/codex", message: "--flag-like", instructions: "y" });
+  assert.ok(custom.args.includes("/opt/codex"));
+  assert.deepEqual(custom.args.slice(-2), ["--", "--flag-like"]);
+});
+
+test("parseCodex returns the last accepted agent_message only after turn.completed", () => {
+  const lines = [
+    JSON.stringify({ type: "thread.started", thread_id: "t" }),
+    JSON.stringify({ type: "turn.started" }),
+    JSON.stringify({ type: "item.started", item: { id: "i1", type: "agent_message", text: "partial" } }),
+    JSON.stringify({ type: "item.completed", item: { id: "i0", type: "reasoning", text: "thinking" } }),
+    JSON.stringify({ type: "item.completed", item: { id: "i1", type: "agent_message", text: "legacy missing phase" } }),
+    JSON.stringify({ type: "item.updated", item: { id: "i2", type: "agent_message", text: "draft update" } }),
+    JSON.stringify({ type: "item.completed", item: { id: "i2", type: "agent_message", phase: "commentary", text: "progress" } }),
+    JSON.stringify({ type: "item.completed", item: { id: "i3", type: "agent_message", phase: "final_answer", text: "<rewritten_prompt>ok</rewritten_prompt>" } }),
+  ];
+  assert.throws(() => parseCodex(lines.join("\n") + "\n"), /codex error: incomplete stream/);
+  const out = parseCodex(lines.join("\n") + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n");
+  assert.equal(out, "<rewritten_prompt>ok</rewritten_prompt>");
+  const legacy = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "legacy" } }) + "\n" + JSON.stringify({ type: "turn.completed" });
+  assert.equal(parseCodex(legacy), "legacy");
+});
+
+test("parseCodex refuses commentary-only, tools, errors and incomplete streams without leaking text", () => {
+  const secretDraft = "DRAFT SECRET CONTENT examplepass";
+  const completed = JSON.stringify({ type: "turn.completed" });
+  const msg = (item, type = "item.completed") => JSON.stringify({ type, item });
+  const failed = JSON.stringify({ type: "turn.failed", error: { message: "bad prompt: " + secretDraft } });
+  const errorEvent = JSON.stringify({ type: "error", message: "raw " + secretDraft });
+  const cases = [
+    failed,
+    errorEvent,
+    msg({ id: "x", type: "command_execution", command: "cat " + secretDraft, aggregated_output: secretDraft }),
+    msg({ id: "x", type: "file_change", changes: [secretDraft] }),
+    msg({ id: "x", type: "mcp_tool_call", arguments: { text: secretDraft } }),
+    msg({ id: "x", type: "web_search", query: secretDraft }),
+    msg({ id: "x", type: "image_generation", prompt: secretDraft }),
+    msg({ id: "x", type: "STREAM_CONTROLLED_" + secretDraft }),
+  ];
+  for (const bad of cases) {
+    assert.throws(
+      () => parseCodex(bad + "\n"),
+      (e) => e instanceof Error && e.message.startsWith("codex error") && !e.message.includes(secretDraft),
+      bad,
+    );
+  }
+  const parseCodexError = (stream) => {
+    try {
+      parseCodex(stream);
+    } catch (e) {
+      return e;
+    }
+    assert.fail("expected codex error");
+  };
+  const unknownType = parseCodexError(msg({ id: "x", type: "STREAM_CONTROLLED_TYPE" }));
+  assert.equal(unknownType.message, "codex error: unexpected item event");
+  const commentaryOnly = msg({ type: "agent_message", phase: "commentary", text: secretDraft }) + "\n" + completed;
+  assert.throws(() => parseCodex(commentaryOnly), (e) => e.message === "codex error: missing final message");
+  const badPhase = msg({ type: "agent_message", phase: "STREAM_PHASE_" + secretDraft, text: secretDraft }) + "\n" + completed;
+  assert.throws(() => parseCodex(badPhase), (e) => e.message === "codex error: unexpected agent message phase");
+  assert.throws(() => parseCodex(completed + "\n"), /codex error: missing final message/);
+  assert.throws(() => parseCodex("not json " + secretDraft + "\n" + completed), (e) => e.message.startsWith("codex error") && !e.message.includes(secretDraft));
+  assert.throws(() => parseCodex(msg({ type: "agent_message", text: "ok" }) + "\n" + completed + "\n" + JSON.stringify({ type: "turn.started" })), /codex error/);
+  assert.throws(() => parseCodex(null), /codex error: incomplete stream/);
+  assert.throws(() => parseCodex(""), /codex error: incomplete stream/);
 });
