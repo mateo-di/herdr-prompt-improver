@@ -603,6 +603,10 @@ export function clearKeys(kind, rows) {
   return keys;
 }
 
+export function tempDirArgs(os) {
+  return ["-d", "-t", "prompt-improver.XXXXXXXXXX"];
+}
+
 // A private temp dir made by mktemp for one run.
 export function isPrivateTempDir(path) {
   return typeof path === "string" && /^\/(?:[^\0\n]*\/)?prompt-improver\.[A-Za-z0-9]{10}$/.test(path) && !path.split("/").includes("..");
