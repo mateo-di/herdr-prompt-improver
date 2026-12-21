@@ -641,6 +641,157 @@ export function stderrNote(stderr) {
   return (out + line.slice(at)).slice(0, 200);
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in codex backend
+// ---------------------------------------------------------------------------
+
+// Missing config defaults to opencode; unknown or malformed fails closed.
+export function parseBackendConfig(text) {
+  if (text === null || text === undefined) return "opencode";
+  const invalid = () => new Error('invalid prompt-improver.json: expected {"backend":"codex"}');
+  if (typeof text !== "string") throw invalid();
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    throw invalid();
+  }
+  if (typeof config !== "object" || config === null || Array.isArray(config)) throw invalid();
+  const keys = Object.keys(config);
+  if (keys.length !== 1 || keys[0] !== "backend") throw invalid();
+  if (config.backend !== "opencode" && config.backend !== "codex") throw invalid();
+  return config.backend;
+}
+
+// The prompt-rewriter.md body after its front matter, used as developer text.
+export function rewriteInstructions(markdown) {
+  if (typeof markdown !== "string") throw new Error("prompt-rewriter instructions are missing");
+  const text = markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  let body = text;
+  if (text.startsWith("---")) {
+    if (!text.startsWith("---\n")) throw new Error("prompt-rewriter instructions front matter is malformed");
+    const match = /^---\n[\s\S]*?\n---[ \t]*(?:\n|$)/.exec(text);
+    if (!match) throw new Error("prompt-rewriter instructions front matter is malformed");
+    body = text.slice(match[0].length);
+  }
+  const out = body.trim();
+  if (!out) throw new Error("prompt-rewriter instructions are empty");
+  return out;
+}
+
+// Environment sanitization shared by the codex login-status check and exec.
+const CODEX_UNSET_ENV = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENAI_ACCESS_TOKEN",
+  "OPENAI_BASE_URL",
+  "CODEX_ACCESS_TOKEN",
+  "OPENAI_IDENTITY_TOKEN_FILE",
+  "OPENAI_IDENTITY_TOKEN_SOURCE",
+  "OPENAI_FEDERATION_RULE_ID",
+  "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+];
+
+function codexEnvCommand(bin, rest) {
+  const args = [];
+  for (const name of CODEX_UNSET_ENV) args.push("-u", name);
+  args.push(bin, ...rest);
+  return { command: "env", args };
+}
+
+// Installed codex login status with the same sanitized env, no forced login.
+export function codexLoginStatusCommand({ bin = "codex" } = {}) {
+  return codexEnvCommand(bin, ["login", "status"]);
+}
+
+// Success only on exit 0 with the exact sanitized line in stdout or stderr.
+export function codexLoginStatusOk(result) {
+  if (!result || result.code !== 0) return false;
+  for (const stream of [result.stdout, result.stderr]) {
+    if (typeof stream !== "string") continue;
+    const lines = sanitize(stream).split("\n").map((line) => line.trim());
+    if (lines.includes("Logged in using ChatGPT")) return true;
+  }
+  return false;
+}
+
+// Installed codex exec with API-key/identity env and user config ignored, ChatGPT
+// login forced and tools disabled. The prompt is one argv item after `--`.
+export function codexCommand({ bin = "codex", message, instructions }) {
+  if (typeof message !== "string" || message.trim() === "") throw new TypeError("message is required");
+  if (typeof instructions !== "string" || instructions.trim() === "") throw new TypeError("instructions are required");
+  const rest = [
+    "exec",
+    "--ignore-user-config",
+    "--ephemeral",
+    "--no-subagents",
+    "--sandbox", "read-only",
+    "--skip-git-repo-check",
+  ];
+  for (const c of [
+    'model_reasoning_effort="low"',
+    'forced_login_method="chatgpt"',
+    `developer_instructions=${JSON.stringify(instructions)}`,
+    'web_search="disabled"',
+    "project_doc_max_bytes=0",
+  ]) {
+    rest.push("-c", c);
+  }
+  for (const feature of [
+    "shell_tool", "apps", "browser_use", "computer_use", "plugins", "hooks", "image_generation",
+  ]) {
+    rest.push("--disable", feature);
+  }
+  rest.push("--json", "--", message);
+  return codexEnvCommand(bin, rest);
+}
+
+// Final agent_message only after turn.completed; errors never echo stream text.
+export function parseCodex(stdout) {
+  const fail = (code) => { throw new Error(`codex error: ${code}`); };
+  if (typeof stdout !== "string") fail("incomplete stream");
+  let text = "";
+  let completed = false;
+  for (const line of stdout.split("\n")) {
+    if (line.trim() === "") continue;
+    if (completed) fail("unexpected event after completion");
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      fail("invalid event");
+    }
+    if (!ev || typeof ev !== "object" || Array.isArray(ev) || typeof ev.type !== "string") fail("invalid event");
+    if (ev.type === "thread.started" || ev.type === "turn.started") continue;
+    if (ev.type === "error") fail("stream error");
+    if (ev.type === "turn.failed") fail("turn failed");
+    if (ev.type === "turn.completed") {
+      completed = true;
+      continue;
+    }
+    if (ev.type === "item.started" || ev.type === "item.updated" || ev.type === "item.completed") {
+      const item = ev.item;
+      if (!item || typeof item !== "object" || Array.isArray(item)) fail("invalid item");
+      if (item.type === "reasoning") continue;
+      if (item.type !== "agent_message") fail("unexpected item event");
+      if (ev.type === "item.completed") {
+        const phase = item.phase;
+        if (phase !== undefined && phase !== "final_answer" && phase !== "commentary") {
+          fail("unexpected agent message phase");
+        }
+        if (phase === "commentary") continue;
+        if (typeof item.text !== "string") fail("invalid item");
+        text = item.text;
+      }
+      continue;
+    }
+    fail("unexpected event");
+  }
+  if (!completed) fail("incomplete stream");
+  if (text.trim() === "") fail("missing final message");
+  return text;
+}
+
 // opencode runs with a private config (XDG_CONFIG_HOME) and a private, throwaway
 // data dir with an in-memory database, so the message is written nowhere
 // shared. `env` adds NAME=VALUE pairs (the Vertex project and location).
