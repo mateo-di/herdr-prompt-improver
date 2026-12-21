@@ -27,6 +27,7 @@ import {
   resolveOpencodeBin,
   stderrNote,
   validOpencodeSetting,
+  vertexFromOpencodeConfig,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -857,6 +858,52 @@ test("redaction of adversarial 8 KB inputs finishes quickly", () => {
 
 test("wrapsSecret refuses a boundary space at the start of a quoted secret", () => {
   assert.ok(wrapsSecret({ parts: ['password="', 'examplepass"'] }));
+});
+
+test("vertexFromOpencodeConfig reads google-vertex project and location", () => {
+  const text = JSON.stringify({ provider: { "google-vertex": { options: { project: "example-project", location: "us-central1" } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(text), { project: "example-project", location: "us-central1" });
+});
+
+test("vertexFromOpencodeConfig leaves location empty when missing", () => {
+  const text = JSON.stringify({ provider: { "google-vertex": { options: { project: "example-project" } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(text), { project: "example-project", location: "" });
+});
+
+test("vertexFromOpencodeConfig leaves both empty when the provider is missing", () => {
+  assert.deepEqual(vertexFromOpencodeConfig(JSON.stringify({ provider: {} })), { project: "", location: "" });
+  assert.deepEqual(vertexFromOpencodeConfig(JSON.stringify({})), { project: "", location: "" });
+});
+
+test("vertexFromOpencodeConfig leaves both empty when options is not an object", () => {
+  for (const options of [null, "x", 5, ["example-project"], true]) {
+    const text = JSON.stringify({ provider: { "google-vertex": { options } } });
+    assert.deepEqual(vertexFromOpencodeConfig(text), { project: "", location: "" }, JSON.stringify(options));
+  }
+});
+
+test("vertexFromOpencodeConfig leaves both empty on invalid JSON", () => {
+  assert.deepEqual(vertexFromOpencodeConfig("{not json"), { project: "", location: "" });
+});
+
+test("vertexFromOpencodeConfig leaves both empty on null or non-string input", () => {
+  for (const input of [null, undefined, 5, {}]) {
+    assert.deepEqual(vertexFromOpencodeConfig(input), { project: "", location: "" }, String(input));
+  }
+});
+
+test("vertexFromOpencodeConfig ignores non-string values", () => {
+  const text = JSON.stringify({ provider: { "google-vertex": { options: { project: 5, location: { x: 1 } } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(text), { project: "", location: "" });
+  const partial = JSON.stringify({ provider: { "google-vertex": { options: { project: "example-project", location: null } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(partial), { project: "example-project", location: "" });
+});
+
+test("vertexFromOpencodeConfig trims whitespace", () => {
+  const text = JSON.stringify({ provider: { "google-vertex": { options: { project: "  example-project \n", location: " us-central1  " } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(text), { project: "example-project", location: "us-central1" });
+  const blank = JSON.stringify({ provider: { "google-vertex": { options: { project: "   ", location: "\t" } } } });
+  assert.deepEqual(vertexFromOpencodeConfig(blank), { project: "", location: "" });
 });
 
 test("'paste again to expand' only counts as a whole footer row", () => {

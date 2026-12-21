@@ -609,6 +609,24 @@ export function resolveOpencodeBin(setting, whichResult) {
 // would become an env assignment). Spaces are fine: it is one argv item.
 export const validOpencodeSetting = (v) => typeof v === "string" && v.trim() !== "" && !v.includes("=");
 
+// The Vertex project and location from opencode's config text: the google-vertex
+// provider options. Anything missing or invalid leaves that value empty; never throws.
+export function vertexFromOpencodeConfig(text) {
+  const out = { project: "", location: "" };
+  if (typeof text !== "string") return out;
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    return out;
+  }
+  const options = config?.provider?.["google-vertex"]?.options;
+  if (typeof options !== "object" || options === null || Array.isArray(options)) return out;
+  if (typeof options.project === "string") out.project = options.project.trim();
+  if (typeof options.location === "string") out.location = options.location.trim();
+  return out;
+}
+
 // The first non-empty stderr line, for the error message: cleaned, secrets
 // replaced, capped.
 export function stderrNote(stderr) {

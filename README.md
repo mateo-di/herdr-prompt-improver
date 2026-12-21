@@ -7,13 +7,13 @@ A Herdr App overlay mod. It reads the draft in the focused Claude Code or Codex 
 Symlink `mods/prompt-improver` into `~/.config/herdr-app/mods/`, or get it through herdr-glass. Herdr App hot-loads a mod folder as soon as `main.js` appears, and a mod loaded before its `mod.json` is given its own block in the live layout. So copy `mod.json` first, or copy the folder elsewhere and move it into `mods/` in one step. Then bind it in `~/.config/herdr-app/keys.json`:
 
 ```json
-"ctrl-space e": "mod.open:prompt-improver"
+"ctrl-space shift-r": "mod.open:prompt-improver"
 ```
 
 ## Requirements
 
 - `opencode` on PATH with Vertex credentials. The model is a setting.
-- Vertex models need `vertex_project` and `vertex_location`, set in `mod.json` or present in Herdr App's environment (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_VERTEX_LOCATION`), because the mod does not read your opencode config.
+- Vertex models need `vertex_project` and `vertex_location`, set in `mod.json`, falling back to opencode's google-vertex provider options in `~/.config/opencode/opencode.json`, or present in Herdr App's environment (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_VERTEX_LOCATION`).
 - Herdr App with local Claude Code or Codex agents.
 
 ## Settings
@@ -24,7 +24,7 @@ In `mods/prompt-improver/mod.json`, under `settings`:
 - `timeout_ms`: how long to wait for the rewrite (default 45000)
 - `max_draft_chars`: longer drafts are refused, not truncated (default 8000)
 - `opencode`: the opencode command name or an absolute path (default `opencode`). A mise shim is resolved to the real binary automatically, because the private config dir hides mise's own config from the shim; for other version-manager shims, set the absolute path
-- `vertex_project`, `vertex_location`: passed to opencode as `GOOGLE_CLOUD_PROJECT` and `GOOGLE_VERTEX_LOCATION`; empty means the inherited environment applies (default empty)
+- `vertex_project`, `vertex_location`: passed to opencode as `GOOGLE_CLOUD_PROJECT` and `GOOGLE_VERTEX_LOCATION`; an empty value falls back to `provider["google-vertex"].options.project` / `.location` in `~/.config/opencode/opencode.json`, and then to the inherited environment (default empty)
 - `agents_md_chars`: how much of the repo's `AGENTS.md` is sent (default 4000)
 
 ## Safety

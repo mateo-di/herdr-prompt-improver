@@ -9,12 +9,13 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
-  theme, exec, hc, run, appHome, checking, focused, agents, readTextFile, closeOverlay, props,
+  theme, exec, hc, run, appHome, home, checking, focused, agents, readTextFile, closeOverlay, props,
 } from "herdr";
 import {
   agentKind, extractDraft, readComposer, createRedactor, prepareMessage, readAgentsMd, wrapsSecret,
   parseOpencode, parseRewrite, rewriteWarnings, unknownPlaceholders, isPrivateTempDir, removableTempDir,
   staleTempDirsCommand, stripOneNewline, opencodeCommand, resolveOpencodeBin, stderrNote, validOpencodeSetting,
+  vertexFromOpencodeConfig,
 } from "./improver.js";
 import { insertRewrite } from "./insert.js";
 
@@ -55,6 +56,17 @@ async function loadSettings(dir) {
       if (Number.isFinite(s[k]) && s[k] > 0) out[k] = s[k];
     }
   } catch {}
+  // Empty Vertex settings fall back to opencode's own google-vertex provider options.
+  if (!out.vertex_project || !out.vertex_location) {
+    try {
+      const text = await readTextFile(`${home()}/.config/opencode/opencode.json`);
+      if (typeof text === "string") {
+        const fallback = vertexFromOpencodeConfig(text);
+        if (!out.vertex_project) out.vertex_project = fallback.project;
+        if (!out.vertex_location) out.vertex_location = fallback.location;
+      }
+    } catch {}
+  }
   return out;
 }
 
@@ -214,7 +226,7 @@ export default class PromptImprover extends View {
       const how = r.code == null ? `timed out after ${settings.timeout_ms} ms` : `exit ${r.code}`;
       const note = r.code == null ? "" : stderrNote(r.stderr);
       return {
-        error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json for Vertex models.`,
+        error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell, and set vertex_project and vertex_location in mod.json, or opencode's google-vertex provider options in ~/.config/opencode/opencode.json, for Vertex models.`,
       };
     } catch {
       return { error: "Could not start opencode." };
