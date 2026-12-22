@@ -13,6 +13,7 @@ import {
   missingPlaceholders,
   clearKeys,
   opencodeCommand,
+  opencodeEnv,
   readComposer,
   findSecrets,
   wrapsSecret,
@@ -36,12 +37,20 @@ import {
   codexLoginStatusCommand,
   codexLoginStatusOk,
   parseMachineConfig,
+  modelLabel,
+  MODEL_CHOICES,
+  CLAUDE_DEFAULT_MODEL,
   layoutDraft,
   pasteChunks,
   clearChunks,
   hasControlBytes,
   isAllowedChunk,
   CLEAR_FRAME,
+  claudeCommand,
+  claudeLoginStatusCommand,
+  claudeLoginStatusOk,
+  parseClaude,
+  ollamaConfig,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -1317,11 +1326,11 @@ test("parseCodex refuses commentary-only, tools, errors and incomplete streams w
 // Background helpers: machine config, chunks, layout and width.
 
 test("parseMachineConfig defaults, validates keys/types and history range", () => {
-  const dflt = { backend: "opencode", replace: "auto", history: 50 };
+  const dflt = { backend: "opencode", model: "", replace: "auto", history: 50 };
   assert.deepEqual(parseMachineConfig(null), dflt);
   assert.deepEqual(parseMachineConfig(undefined), dflt);
   assert.deepEqual(parseMachineConfig('{"backend":"codex","replace":"confirm","history":0}'), {
-    backend: "codex", replace: "confirm", history: 0,
+    backend: "codex", model: "", replace: "confirm", history: 0,
   });
   assert.deepEqual(parseMachineConfig('{"history":500}'), { ...dflt, history: 500 });
   for (const bad of [
@@ -1468,4 +1477,173 @@ test("focusedTerminal is the terminal that has focus, never the agent a block sh
   assert.equal(focusedTerminal({ agent: "t1", terminal: "t4", shown: "t5" }), "t5");
   assert.equal(focusedTerminal({ agent: "t1", terminal: null, shown: null }), null);
   assert.equal(focusedTerminal(null), null);
+});
+
+// ---------------------------------------------------------------------------
+// Model choice / machine config
+// ---------------------------------------------------------------------------
+
+test("MODEL_CHOICES are accepted by parseMachineConfig", () => {
+  for (const choice of MODEL_CHOICES) {
+    const cfg = parseMachineConfig(JSON.stringify(choice));
+    assert.equal(cfg.backend, choice.backend);
+    assert.equal(cfg.model, choice.model);
+  }
+});
+
+test("opencode model validation is linear and accepts a single variant", () => {
+  const t0 = Date.now();
+  assert.throws(() => parseMachineConfig(JSON.stringify({ backend: "opencode", model: "a" + "/a".repeat(90) + "!" })), /prompt-improver\.json/);
+  assert.ok(Date.now() - t0 < 100);
+  assert.throws(() => parseMachineConfig(JSON.stringify({ backend: "opencode", model: "openai/gpt-6#high#low" })), /prompt-improver\.json/);
+  assert.equal(parseMachineConfig(JSON.stringify({ backend: "opencode", model: "openai/gpt-6#high" })).model, "openai/gpt-6#high");
+});
+
+test("parseMachineConfig validates model per backend and key order", () => {
+  assert.deepEqual(parseMachineConfig('{"model":"gpt-5","backend":"codex","replace":"confirm"}'), {
+    backend: "codex", model: "gpt-5", replace: "confirm", history: 50,
+  });
+  assert.deepEqual(parseMachineConfig('{"model":"claude-sonnet-5-5","backend":"claude"}'), {
+    backend: "claude", model: "claude-sonnet-5-5", replace: "auto", history: 50,
+  });
+  assert.deepEqual(parseMachineConfig('{"backend":"opencode","model":"ollama/llama3"}'), {
+    backend: "opencode", model: "ollama/llama3", replace: "auto", history: 50,
+  });
+  for (const bad of [
+    '{"backend":"codex","model":"openai/gpt-5"}',
+    '{"backend":"codex","model":"gpt-5#fast"}',
+    '{"backend":"claude","model":"anthropic/claude-sonnet-5-5"}',
+    '{"backend":"claude","model":"claude#fast"}',
+    '{"backend":"opencode","model":"gpt-5"}',
+    '{"backend":"opencode","model":"/nope"}',
+    '{"backend":"opencode","model":"bad provider/x"}',
+    '{"backend":"opencode","model":5}',
+    '{"backend":"opencode","model":"   "}',
+    '{"model":"gpt-5"}',
+    `{"backend":"codex","model":"${"a".repeat(201)}"}`,
+  ]) {
+    assert.throws(() => parseMachineConfig(bad), /prompt-improver\.json/, bad);
+  }
+});
+
+test("modelLabel formats backends", () => {
+  assert.equal(modelLabel({ backend: "codex", model: "" }), "Codex (ChatGPT)");
+  assert.equal(modelLabel({ backend: "codex", model: "gpt-5" }), "Codex (ChatGPT) · gpt-5");
+  assert.equal(modelLabel({ backend: "claude", model: "claude-sonnet-5-5" }), "Claude · claude-sonnet-5-5");
+  assert.equal(modelLabel({ backend: "opencode", model: "google-vertex/gemini-4-neon" }), "google-vertex/gemini-4-neon");
+});
+
+test("codexCommand adds -m before -- only when model is set", () => {
+  const base = codexCommand({ message: "hi", instructions: "inst" });
+  assert.deepEqual(base.args.slice(-3), ["--json", "--", "hi"]);
+  const withModel = codexCommand({ message: "hi", instructions: "inst", model: "gpt-5" });
+  assert.deepEqual(withModel.args.slice(-5), ["--json", "-m", "gpt-5", "--", "hi"]);
+  const empty = codexCommand({ message: "hi", instructions: "inst", model: "" });
+  assert.deepEqual(empty, base);
+});
+
+test("opencodeEnv is shared and opencodeCommand keeps google-vertex argv identical", () => {
+  const env = opencodeEnv({
+    rewriterDir: "/tmp/re", dataDir: "/tmp/d", db: ":memory:",
+    env: { GOOGLE_CLOUD_PROJECT: "p", GOOGLE_VERTEX_LOCATION: "global" },
+  });
+  const cmd = opencodeCommand({
+    rewriterDir: "/tmp/re", dataDir: "/tmp/d", model: "google-vertex/gemini-4-neon", message: "hi",
+    env: { GOOGLE_CLOUD_PROJECT: "p", GOOGLE_VERTEX_LOCATION: "global" },
+  });
+  assert.deepEqual(cmd.args.slice(0, env.length), env);
+  assert.deepEqual(cmd.args.slice(env.length), [
+    "opencode", "run", "--standalone", "--agent", "prompt-rewriter", "--title", "prompt-improver",
+    "-m", "google-vertex/gemini-4-neon", "--format", "json", "hi",
+  ]);
+  const dbFile = opencodeEnv({ rewriterDir: "/tmp/re", dataDir: "/tmp/d", db: "/tmp/d/run.db" });
+  assert.ok(dbFile.includes("OPENCODE_DB=/tmp/d/run.db"));
+  assert.ok(!dbFile.includes("OPENCODE_DB=:memory:"));
+});
+
+test("ollamaConfig accepts a narrow provider block and refuses bad ones", () => {
+  const text = JSON.stringify({
+    provider: {
+      ollama: {
+        npm: "@ai-sdk/openai-compatible",
+        name: "Ollama",
+        options: { baseURL: "http://127.0.0.1:11434/v1", timeout: 600000 },
+        models: { "llama3": { name: "llama3" }, "qwen": { name: "qwen" } },
+      },
+      other: { keep: true },
+    },
+  });
+  const got = ollamaConfig(text, "llama3");
+  assert.equal(got.baseURL, "http://127.0.0.1:11434/v1");
+  const content = JSON.parse(got.content);
+  assert.deepEqual(Object.keys(content.provider), ["ollama"]);
+  assert.deepEqual(Object.keys(content.provider.ollama.models), ["llama3"]);
+  assert.deepEqual(content.provider.ollama.options, { baseURL: "http://127.0.0.1:11434/v1" });
+  assert.equal(content.provider.ollama.npm, "@ai-sdk/openai-compatible");
+  assert.equal("timeout" in content.provider.ollama.options, false);
+  assert.equal(ollamaConfig(text, "missing"), null);
+  assert.equal(ollamaConfig(text.replace("@ai-sdk/openai-compatible", "other"), "llama3"), null);
+  assert.equal(ollamaConfig(text.replace("http://127.0.0.1:11434/v1", "ftp://127.0.0.1:11434/v1"), "llama3"), null);
+  assert.equal(ollamaConfig(text.replace("http://127.0.0.1:11434/v1", "http://user@127.0.0.1:11434/v1"), "llama3"), null);
+  assert.equal(ollamaConfig("{not json", "llama3"), null);
+});
+
+test("claudeCommand builds the env-sanitized argv", () => {
+  const { command, args } = claudeCommand({ message: "hello", instructions: "be strict", model: "claude-sonnet-5-5" });
+  assert.equal(command, "env");
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]) {
+    assert.ok(args.some((a, i) => a === "-u" && args[i + 1] === name), name);
+  }
+  const bin = args.indexOf("claude");
+  assert.ok(bin > 0);
+  assert.deepEqual(args.slice(bin + 1, bin + 4), ["-p", "--safe-mode", "--tools"]);
+  assert.equal(args[bin + 4], "");
+  assert.ok(args.includes("--strict-mcp-config"));
+  assert.ok(args.includes("--disable-slash-commands"));
+  assert.ok(args.includes("--no-session-persistence"));
+  assert.ok(args.includes("--no-chrome"));
+  assert.deepEqual(args.slice(args.indexOf("--permission-prompts"), args.indexOf("--permission-prompts") + 2), ["--permission-prompts", "none"]);
+  assert.deepEqual(args.slice(args.indexOf("--effort"), args.indexOf("--effort") + 2), ["--effort", "low"]);
+  assert.deepEqual(args.slice(args.indexOf("--output-format"), args.indexOf("--output-format") + 2), ["--output-format", "json"]);
+  assert.deepEqual(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2), ["--model", "claude-sonnet-5-5"]);
+  assert.deepEqual(args.slice(args.indexOf("--system-prompt"), args.indexOf("--system-prompt") + 2), ["--system-prompt", "be strict"]);
+  assert.deepEqual(args.slice(-2), ["--", "hello"]);
+  assert.ok(!args.includes("--bare"));
+});
+
+test("claudeLoginStatusCommand and claudeLoginStatusOk", () => {
+  const cmd = claudeLoginStatusCommand({ bin: "/opt/claude" });
+  assert.equal(cmd.command, "env");
+  assert.equal(cmd.args.at(-4), "/opt/claude");
+  assert.deepEqual(cmd.args.slice(-3), ["auth", "status", "--json"]);
+  const ok = { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "x@y.com" }) };
+  assert.equal(claudeLoginStatusOk(ok), true);
+  for (const bad of [
+    { code: 1, stdout: ok.stdout },
+    { code: 0, stdout: JSON.stringify({ loggedIn: false, authMethod: "claude.ai", apiProvider: "firstParty" }) },
+    { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: "oauth", apiProvider: "firstParty" }) },
+    { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "bedrock" }) },
+    { code: 0, stdout: "not json" },
+    { code: 0, stdout: "" },
+    null,
+  ]) {
+    assert.equal(claudeLoginStatusOk(bad), false, JSON.stringify(bad));
+  }
+});
+
+test("parseClaude accepts only a clean success result", () => {
+  assert.equal(parseClaude(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" })), "ok");
+  assert.equal(parseClaude(JSON.stringify({ type: "result", subtype: "success", is_error: false, permission_denials: [], result: "ok" })), "ok");
+  for (const bad of [
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "" }),
+    JSON.stringify({ type: "result", subtype: "error", is_error: false, result: "ok" }),
+    JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "ok" }),
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, permission_denials: [{}], result: "ok" }),
+    JSON.stringify({ type: "other", subtype: "success", is_error: false, result: "ok" }),
+    "not json",
+    "",
+    null,
+  ]) {
+    assert.throws(() => parseClaude(bad), /claude error:/);
+  }
 });
