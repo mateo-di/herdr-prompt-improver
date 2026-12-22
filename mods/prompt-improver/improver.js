@@ -12,6 +12,10 @@ const MORE_RULE = /^\s*─{2,}\s+[↑↓]\s*\d+ more\s+─{2,}\s*$/;
 const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|\? for shortcuts|← (?:for agents|\d+ agents))/i;
 // Shown in place of the mode line for a few seconds after a collapsed paste; a whole row only.
 const CLAUDE_PASTE_FOOTER = /^\s*paste again to expand\s*$/i;
+// The mode row. A background shell takes the place of its shift+tab hint, and the
+// agents hint goes once there is a draft, so the mode itself has to be enough.
+const CLAUDE_MODE_FOOTER = /^\s*(?:⏵⏵|⏸)\s+(?:[a-z]+\s+){1,2}on(?:\s|$)/i;
+const CLAUDE_FOOTERS = [CLAUDE_FOOTER, CLAUDE_PASTE_FOOTER, CLAUDE_MODE_FOOTER];
 const CODEX_FOOTER = /(?:\? for shortcuts|← for agents|tab to queue message|context \d+% used|\d+% context left)/i;
 const CODEX_MODEL_LINE = /^\s*(?:gpt-[\w.-]+|codex[\w.-]*|o[134](?:-[\w.-]+)?)\b.*\s·\s/i;
 const CLAUDE_PROMPT_RULE = /^\s*❯(?:\s+|$)/;
@@ -52,7 +56,7 @@ function composerParts(lines, marker) {
 function claudeComposer(lines) {
   const close = lines.findLastIndex((line) => DRAWN_RULE.test(line) || MORE_RULE.test(line));
   if (close < 0 || close < lines.length - 7) return null;
-  if (!lines.slice(close + 1).some((line) => CLAUDE_FOOTER.test(line) || CLAUDE_PASTE_FOOTER.test(line))) return null;
+  if (!lines.slice(close + 1).some((line) => CLAUDE_FOOTERS.some((footer) => footer.test(line)))) return null;
   const open = lines
     .slice(0, close)
     .findLastIndex((line) => DRAWN_RULE.test(line) || NAMED_RULE.test(line) || MORE_RULE.test(line));
