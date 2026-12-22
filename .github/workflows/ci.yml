@@ -23,5 +23,8 @@ jobs:
           node --check mods/prompt-improver/main.js
           node --check mods/prompt-improver/improver.js
           node --check mods/prompt-improver/insert.js
+          node --check mods/prompt-improver/jobs.js
+          node --check mods/prompt-improver/rewrite.js
+          python3 -m py_compile mods/prompt-improver/paste.py
       - name: Unit tests
         run: node --test tests/*.test.mjs

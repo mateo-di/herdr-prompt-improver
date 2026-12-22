@@ -29,12 +29,18 @@ import {
   stderrNote,
   validOpencodeSetting,
   vertexFromOpencodeConfig,
-  parseBackendConfig,
   rewriteInstructions,
   codexCommand,
   parseCodex,
   codexLoginStatusCommand,
   codexLoginStatusOk,
+  parseMachineConfig,
+  layoutDraft,
+  pasteChunks,
+  clearChunks,
+  hasControlBytes,
+  isAllowedChunk,
+  CLEAR_FRAME,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -589,6 +595,17 @@ test("rewriteWarnings work on redacted texts and list what the rewrite added", (
   assert.ok(!all.includes("Added by the rewrite: src/new.ts, npm"));
 });
 
+test("rewriteWarnings do not take prose for literals the rewrite added", () => {
+  const added = (prompt) => rewriteWarnings({ redactedDraft: "add pagination", redactedAgents: "", prompt })
+    .filter((w) => w.startsWith("Added by the rewrite"));
+  assert.deepEqual(added("Check the query/service layer and pick a style (e.g., page/limit, offset/limit, i.e. one)."), []);
+  assert.deepEqual(added("Edit src/users, /etc/hosts, a/b/c, list.ts, https://x.io and --force."),
+    ["Added by the rewrite: src/users, /etc/hosts, a/b/c, list.ts, https://x.io, --force"]);
+  // A pair the draft had is still reported when the rewrite loses it.
+  assert.ok(rewriteWarnings({ redactedDraft: "use page/limit", redactedAgents: "", prompt: "paginate" })
+    .includes("Not in the rewrite: page/limit"));
+});
+
 test("opencodeCommand needs a data dir and ignores env names it already sets", () => {
   assert.throws(() => opencodeCommand({ rewriterDir: "/r", model: "m", message: "x" }), TypeError);
   const { args } = opencodeCommand({ rewriterDir: "/r", dataDir: "/d", model: "m", message: "x", env: { XDG_DATA_HOME: "/evil" } });
@@ -623,9 +640,14 @@ test("extractDraft returns raw rows and refuses pasted-content chips", () => {
 });
 
 test("readComposer tells an empty composer from no composer", () => {
-  assert.deepEqual(readComposer("claude", claude("❯ ")), { empty: true });
-  assert.deepEqual(readComposer("claude", claude('❯ Try "fix lint errors"')), { empty: true, placeholder: 'Try "fix lint errors"' });
-  assert.deepEqual(readComposer("codex", codex("› Ask Codex to do anything")), { empty: true, placeholder: "Ask Codex to do anything" });
+  const a = readComposer("claude", claude("❯ "));
+  assert.deepEqual(a, { empty: true, width: 19 });
+  const b = readComposer("claude", claude('❯ Try "fix lint errors"'));
+  assert.deepEqual(b, { empty: true, placeholder: 'Try "fix lint errors"', width: 19 });
+  const c = readComposer("codex", codex("› Ask Codex to do anything"));
+  assert.equal(c.empty, true);
+  assert.equal(c.placeholder, "Ask Codex to do anything");
+  assert.ok(c.width >= 80);
   assert.equal(readComposer("claude", screen("just some output")), null);
   assert.equal(readComposer("codex", screen("just some output")), null);
 });
@@ -971,7 +993,9 @@ test("extractDraft reads OpenCode multi-line drafts including blank ┃ separato
 });
 
 test("readComposer and extractDraft handle empty OpenCode session and home placeholders", () => {
-  assert.deepEqual(readComposer("opencode", opencodeSession("  ┃")), { empty: true });
+  const emptySession = readComposer("opencode", opencodeSession("  ┃"));
+  assert.equal(emptySession.empty, true);
+  assert.ok(emptySession.width > 0);
   assert.equal(extractDraft("opencode", opencodeSession("  ┃")), null);
 
   for (const placeholder of [
@@ -981,7 +1005,10 @@ test("readComposer and extractDraft handle empty OpenCode session and home place
     "Ask anything, / for commands, @ for context…",
   ]) {
     const view = opencodeHome(`  ┃  ${placeholder}`);
-    assert.deepEqual(readComposer("opencode", view), { empty: true, placeholder }, placeholder);
+    const got = readComposer("opencode", view);
+    assert.equal(got.empty, true, placeholder);
+    assert.equal(got.placeholder, placeholder, placeholder);
+    assert.ok(got.width > 0, placeholder);
     assert.equal(extractDraft("opencode", view), null, placeholder);
   }
 });
@@ -1085,29 +1112,30 @@ test("clearKeys supports opencode", () => {
 
 // Opt-in codex backend and codex exec parsing.
 
-test("parseBackendConfig defaults to opencode when the config file is missing", () => {
-  assert.equal(parseBackendConfig(null), "opencode");
-  assert.equal(parseBackendConfig(undefined), "opencode");
+test("the backend defaults to opencode when the config file is missing", () => {
+  assert.equal(parseMachineConfig(null).backend, "opencode");
+  assert.equal(parseMachineConfig(undefined).backend, "opencode");
 });
 
-test("parseBackendConfig selects codex only on explicit opt-in and validates the file", () => {
-  assert.equal(parseBackendConfig('{"backend":"codex"}'), "codex");
-  assert.equal(parseBackendConfig(' { "backend": "opencode" } '), "opencode");
+test("the backend selects codex only on explicit opt-in and validates the file", () => {
+  assert.equal(parseMachineConfig('{"backend":"codex"}').backend, "codex");
+  assert.equal(parseMachineConfig(' { "backend": "opencode" } ').backend, "opencode");
   for (const bad of [
     "",
     "{not json",
     "null",
     "[]",
     '"codex"',
-    "{}",
     '{"backend":"openai"}',
     '{"backend":"chatgpt"}',
     '{"backend":true}',
     '{"backend":"codex","extra":1}',
     '{"backend":"codex"',
   ]) {
-    assert.throws(() => parseBackendConfig(bad), /prompt-improver\.json/, bad);
+    assert.throws(() => parseMachineConfig(bad), /prompt-improver\.json/, bad);
   }
+  // "{}" used to be refused; replace and history are allowed keys now, so it is the defaults.
+  assert.equal(parseMachineConfig("{}").backend, "opencode");
 });
 
 test("rewriteInstructions returns only the body after the front matter", () => {
@@ -1275,4 +1303,151 @@ test("parseCodex refuses commentary-only, tools, errors and incomplete streams w
   assert.throws(() => parseCodex(msg({ type: "agent_message", text: "ok" }) + "\n" + completed + "\n" + JSON.stringify({ type: "turn.started" })), /codex error/);
   assert.throws(() => parseCodex(null), /codex error: incomplete stream/);
   assert.throws(() => parseCodex(""), /codex error: incomplete stream/);
+});
+
+// Background helpers: machine config, chunks, layout and width.
+
+test("parseMachineConfig defaults, validates keys/types and history range", () => {
+  const dflt = { backend: "opencode", replace: "auto", history: 50 };
+  assert.deepEqual(parseMachineConfig(null), dflt);
+  assert.deepEqual(parseMachineConfig(undefined), dflt);
+  assert.deepEqual(parseMachineConfig('{"backend":"codex","replace":"confirm","history":0}'), {
+    backend: "codex", replace: "confirm", history: 0,
+  });
+  assert.deepEqual(parseMachineConfig('{"history":500}'), { ...dflt, history: 500 });
+  for (const bad of [
+    "", "{not json", "null", "[]", '"codex"',
+    '{"backend":"openai"}', '{"backend":true}',
+    '{"replace":true}', '{"replace":false}', '{"replace":"yes"}', '{"replace":""}',
+    '{"history":-1}', '{"history":501}', '{"history":1.5}', '{"history":"5"}',
+    '{"unknown":1}', '{"backend":"codex","extra":1}',
+  ]) {
+    assert.throws(() => parseMachineConfig(bad), /prompt-improver\.json/, bad);
+  }
+});
+
+test("paste chunks are one bracketed paste and refuse control bytes", () => {
+  assert.equal(hasControlBytes("plain\ntext\tok"), false);
+  for (const bad of ["a\x1b[31m", "a\rb", "a\x00b", "a\x7fb", "a\x9bb"]) assert.equal(hasControlBytes(bad), true, bad);
+  for (const bad of ["a\x00b", "a\x1bb", "a\rb", ""]) assert.throws(() => pasteChunks(bad), undefined, JSON.stringify(bad));
+  const text = "line one\nline two\t" + "x".repeat(300);
+  assert.deepEqual(pasteChunks(text), [`\x1b[200~${text}\x1b[201~`]);
+  assert.ok(isAllowedChunk(pasteChunks(text)[0]));
+  assert.ok(isAllowedChunk(CLEAR_FRAME));
+  for (const bad of ["\r", "\n", "x", "\x1b[200~\x1b[201~", "\x1b[200~a\rb\x1b[201~", CLEAR_FRAME + "x"]) {
+    assert.equal(isAllowedChunk(bad), false, JSON.stringify(bad));
+  }
+});
+
+test("clearChunks is rows+1 separate 7-byte frames, at least 12", () => {
+  assert.equal(CLEAR_FRAME, "\x05\x15\x7f\x1b[3~");
+  assert.equal(CLEAR_FRAME.length, 7);
+  assert.deepEqual(clearChunks("claude", 1), Array(12).fill(CLEAR_FRAME));
+  assert.equal(clearChunks("codex", 0).length, 12);
+  assert.equal(clearChunks("opencode", 11).length, 12);
+  assert.equal(clearChunks("opencode", 20).length, 21);
+  assert.throws(() => clearChunks("vim", 3));
+});
+
+test("layoutDraft shows the draft as the composer did, on the real OpenCode screen", () => {
+  const bar = " ".repeat(63);
+  const rows = [
+    "", "", "",
+    `${bar}┃`,
+    `${bar}┃  Arregla el parser de fechas que falla con años bisiestos cuando el`,
+    `${bar}┃  usuario escribe el mes en español y además revisa los tests existentes`,
+    `${bar}┃`,
+    `${bar}┃  Pasos:`,
+    `${bar}┃  - primero reproducir`,
+    `${bar}┃      - con sangría de cuatro`,
+    `${bar}┃  - luego arreglar`,
+    `${bar}┃`,
+    `${bar}┃  Build · Gemini 4 Neon Vertex · xhigh`,
+    `${bar}╹${"▀".repeat(74)}`,
+    `${bar.slice(0, 0)}…/background-improve…/background-improve  shift+tab agents  ctrl+p commands`,
+    ...Array(40).fill(""),
+  ];
+  const c = readComposer("opencode", screen(...rows));
+  assert.equal(c.width, 75);
+  assert.equal(
+    layoutDraft(c.rows, "opencode", c.width),
+    "Arregla el parser de fechas que falla con años bisiestos cuando el " +
+      "usuario escribe el mes en español y además revisa los tests existentes\n\n" +
+      "Pasos:\n- primero reproducir\n    - con sangría de cuatro\n- luego arreglar",
+  );
+});
+
+test("layoutDraft on Claude strips the prompt margin and keeps blank rows and indentation", () => {
+  const rule = "─".repeat(40);
+  const c = readComposer("claude", screen(
+    "output", rule, "❯ first line", "", "  - item", "      deeper", rule,
+    "  Opus 5.5 v2.1.308 /tmp/probe $0.00", "  ⏵⏵ auto mode on (shift+tab to cycle)"));
+  assert.equal(c.width, 40);
+  assert.equal(layoutDraft(c.rows, "claude", c.width), "first line\n\n- item\n    deeper");
+  assert.equal(layoutDraft(["❯ one", "  two"], "claude", 40), "one\ntwo");
+  // Claude separates its prompt mark with a no-break space.
+  assert.equal(layoutDraft(["❯\u00a0one", "  two"], "claude", 40), "one\ntwo");
+});
+
+test("layoutDraft joins a row only when the previous one filled the box", () => {
+  assert.equal(layoutDraft(["❯ aaaa bbbb", "  cccc"], "claude", 12), "aaaa bbbb cccc");
+  assert.equal(layoutDraft(["❯ aaaa bbbb", "  cccc"], "claude", 40), "aaaa bbbb\ncccc");
+});
+
+test("a Claude transient frame without rule lines reads as null", () => {
+  const transient = screen("output above", "❯ still typing", "  more text", "  Opus 5.5 v2.1.308 /tmp/probe $0.00");
+  assert.equal(readComposer("claude", transient), null);
+});
+
+import { redactedOriginal, findSecrets as findSecretsR } from "../mods/prompt-improver/improver.js";
+
+test("redactedOriginal keeps line breaks, but never leaves part of a wrapped secret", () => {
+  const plain = "first line\n\nsecond line token: abcdefgh1234";
+  const kept = redactedOriginal(createRedactor(), plain.replace(/\n/g, " "), plain);
+  assert.deepEqual(kept, { text: "first line\n\nsecond line token: [[SECRET_1]]", extra: false });
+  const cases = [
+    ['password: "correct horse\nbattery staple" for the db', /correct|horse|battery|staple/],
+    ["password: 'correct horse\nbattery staple' for the db", /correct|horse|battery|staple/],
+    ["run deploy --password\nhunter2verysecret", /hunter2verysecret/],
+    ["use header Authorization: Bearer\nabcdefghijklmnopqrstuvwxyz0123", /abcdefgh|ijklmnop|wxyz0123/],
+  ];
+  for (const [laid, leak] of cases) {
+    const { text } = redactedOriginal(createRedactor(), laid.replace(/\n/g, " "), laid);
+    assert.doesNotMatch(text, leak, laid);
+  }
+});
+
+test("redactedOriginal ends when a secret word is part of its own mark, and blanks a repeat whole", () => {
+  const redacted = (laid) => redactedOriginal(createRedactor(), laid.replace(/\n/g, " "), laid).text;
+  assert.match(redacted('password: "red fox\nruns" and red paint'), /and \[redacted\] paint$/);
+  assert.match(redacted("deploy --password\nhunter2verysecret then xhunter2verysecretx"), /then x\[redacted\]x$/);
+});
+
+test("redactedOriginal flags a secret only the laid-out rows show", () => {
+  const { text, extra } = redactedOriginal(createRedactor(), "see the notes", "token: abcdefgh1234");
+  assert.equal(extra, true);
+  assert.doesNotMatch(text, /abcdefgh1234/);
+});
+
+test("sanitize strips tag characters, separators and soft hyphens; paste filters refuse them", () => {
+  const hidden = ["\u{e0041}", "\u2028", "\u2029", "\u00ad", "\u061c", "\u180e", "\u2060", "\u2064"];
+  for (const h of hidden) {
+    assert.equal(sanitize(`a${h}b`), "ab", JSON.stringify(h));
+    assert.equal(hasControlBytes(`a${h}b`), true, JSON.stringify(h));
+    assert.throws(() => pasteChunks(`a${h}b`));
+    assert.equal(isAllowedChunk(`\x1b[200~a${h}b\x1b[201~`), false);
+  }
+  assert.equal(sanitize("a\u200dB\ufe0f"), "aB\ufe0f", "variation selectors stay");
+});
+
+test("the OpenCode clipping threshold matches the measured caps", () => {
+  const screen = (H, n) => {
+    const rows = ["  ┃", ...Array.from({ length: n }, (_, i) => `  ┃  word${i}`), "  ┃", "  ┃  Build auto · Gemini 4 Neon Vertex", "  ╹" + "▀".repeat(38), "     tab agents  ctrl+p commands"];
+    const text = [...Array(Math.max(0, H - rows.length)).fill(""), ...rows].join("\n");
+    return { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text }) };
+  };
+  for (const [H, cap] of [[58, 18], [50, 15], [45, 14], [40, 12], [36, 11], [30, 9], [26, 7], [24, 7], [20, 5], [16, 5]]) {
+    assert.equal(readComposer("opencode", screen(H, cap))?.clipped, true, `height ${H} at ${cap}`);
+    assert.equal(readComposer("opencode", screen(H, cap - 1))?.clipped, false, `height ${H} below ${cap}`);
+  }
 });
