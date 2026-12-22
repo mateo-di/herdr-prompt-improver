@@ -1588,6 +1588,34 @@ test("ollamaConfig accepts a narrow provider block and refuses bad ones", () => 
   assert.equal(ollamaConfig("{not json", "llama3"), null);
 });
 
+test("ollamaConfig keeps only safe model fields and rejects __proto__", () => {
+  const text = JSON.stringify({
+    provider: {
+      ollama: {
+        npm: "@ai-sdk/openai-compatible",
+        options: { baseURL: "http://127.0.0.1:11434/v1" },
+        models: {
+          "llama3": {
+            id: "llama3",
+            name: "Llama 3",
+            limit: { context: 8192, input: 8192, output: 2048, junk: "x", bad: Infinity },
+            options: { temperature: 0 },
+            headers: { Authorization: "Bearer secret" },
+            provider: { npm: "evil" },
+          },
+        },
+      },
+    },
+  });
+  const got = ollamaConfig(text, "llama3");
+  const entry = JSON.parse(got.content).provider.ollama.models.llama3;
+  assert.deepEqual(entry, { id: "llama3", name: "Llama 3", limit: { context: 8192, input: 8192, output: 2048 } });
+  assert.equal("options" in entry, false);
+  assert.equal("headers" in entry, false);
+  assert.equal("provider" in entry, false);
+  assert.equal(ollamaConfig(text, "__proto__"), null);
+});
+
 test("claudeCommand builds the env-sanitized argv", () => {
   const { command, args } = claudeCommand({ message: "hello", instructions: "be strict", model: "claude-sonnet-5-5" });
   assert.equal(command, "env");

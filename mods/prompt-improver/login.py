@@ -47,20 +47,26 @@ def main(argv):
     if not matches:
         sys.stdout.write("none\n")
         return
-    key_entries = []
+    active = None
     for e in matches:
-        v = e.get("value")
-        if isinstance(v, dict) and v.get("type") == "key":
-            key_entries.append(e)
-    if not key_entries:
-        sys.stdout.write("oauth\n")
-        return
-    chosen = None
-    for e in key_entries:
         if e.get("active") is True:
-            chosen = e
+            active = e
             break
-    if chosen is None:
+    if active is not None:
+        v = active.get("value")
+        if not (isinstance(v, dict) and v.get("type") == "key"):
+            sys.stdout.write("oauth\n")
+            return
+        chosen = active
+    else:
+        key_entries = []
+        for e in matches:
+            v = e.get("value")
+            if isinstance(v, dict) and v.get("type") == "key":
+                key_entries.append(e)
+        if not key_entries:
+            sys.stdout.write("oauth\n")
+            return
         chosen = key_entries[0]
     payload = json.dumps([chosen], separators=(",", ":")).encode("utf-8")
     try:

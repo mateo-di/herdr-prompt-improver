@@ -842,10 +842,20 @@ export function ollamaConfig(text, model) {
   }
   if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return null;
   const models = p.models;
-  if (!models || typeof models !== "object" || Array.isArray(models) || !(model in models)) return null;
+  if (!models || typeof models !== "object" || Array.isArray(models) || !Object.hasOwn(models, model)) return null;
   const entry = models[model];
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-  const out = { npm: p.npm, options: { baseURL }, models: { [model]: entry } };
+  const kept = {};
+  if (typeof entry.id === "string" && entry.id) kept.id = entry.id;
+  if (typeof entry.name === "string" && entry.name) kept.name = entry.name;
+  if (entry.limit && typeof entry.limit === "object" && !Array.isArray(entry.limit)) {
+    const limit = {};
+    for (const k of ["context", "input", "output"]) {
+      if (Number.isFinite(entry.limit[k])) limit[k] = entry.limit[k];
+    }
+    if (Object.keys(limit).length > 0) kept.limit = limit;
+  }
+  const out = { npm: p.npm, options: { baseURL }, models: Object.fromEntries([[model, kept]]) };
   if (typeof p.name === "string" && p.name) out.name = p.name;
   return { baseURL, content: JSON.stringify({ provider: { ollama: out } }) };
 }

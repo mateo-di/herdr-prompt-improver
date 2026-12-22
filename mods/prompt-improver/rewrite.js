@@ -126,6 +126,7 @@ export async function runRewrite(dir, settings, message, backend) {
 
     let command;
     let args;
+    let loginNone = false;
     if (backend === "codex") {
       let instructions;
       try {
@@ -197,7 +198,8 @@ export async function runRewrite(dir, settings, message, backend) {
           return { error: "This provider is signed in with OAuth, which the improver does not copy." };
         }
         if (state === "copied") db = `${tmp}/run.db`;
-        else if (state !== "none") return { error: "Could not copy the opencode login for this provider." };
+        else if (state === "none") loginNone = true;
+        else return { error: "Could not copy the opencode login for this provider." };
       }
       ({ command, args } = opencodeCommand({
         bin,
@@ -227,8 +229,9 @@ export async function runRewrite(dir, settings, message, backend) {
     const vertexHint = String(settings.model).startsWith("google-vertex/")
       ? ", and set vertex_project and vertex_location in mod.json, or opencode's google-vertex provider options in ~/.config/opencode/opencode.json, for Vertex models"
       : "";
+    const loginHint = loginNone ? " No opencode login was found for this provider; `opencode auth login` adds one." : "";
     return {
-      error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell${vertexHint}.`,
+      error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell${vertexHint}.${loginHint}`,
     };
   } catch {
     const name = backend === "codex" ? "codex" : backend === "claude" ? "claude" : "opencode";

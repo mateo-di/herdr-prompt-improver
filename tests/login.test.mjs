@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -154,5 +154,55 @@ process.stderr.write("nope ${SECRET}"); process.exit(7);
   assert.equal(r.stdout, "");
   assert.equal(r.stderr, "could not import opencode login\n");
   assertNoSecret(r);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("login.py returns oauth for active oauth even when an inactive key exists", () => {
+  const { dir, bin, log } = fakeOpencode(`
+const fs = require('fs');
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify([
+  { integrationID: "openrouter", active: false, value: { type: "key", key: "${SECRET}-inactive" } },
+  { integrationID: "openrouter", active: true, value: { type: "oauth", token: "${SECRET}-oauth" } },
+]));
+`);
+  const importLog = join(dir, "import.json");
+  const importBin = join(dir, "import");
+  writeFileSync(importBin, `#!${process.execPath}
+const fs=require('fs');
+fs.writeFileSync(process.env.IMPORT_LOG, fs.readFileSync(0,'utf8'));
+`);
+  chmodSync(importBin, 0o755);
+  const r = runLogin(bin, "openrouter", [importBin], { FAKE_LOG: log, IMPORT_LOG: importLog });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "oauth\n");
+  assert.equal(existsSync(importLog), false);
+  assertNoSecret(r, readFileSync(log, "utf8"));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("login.py copies active key even when an inactive oauth exists", () => {
+  const { dir, bin, log } = fakeOpencode(`
+const fs = require('fs');
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify([
+  { integrationID: "openrouter", active: false, value: { type: "oauth", token: "${SECRET}-oauth" } },
+  { integrationID: "openrouter", active: true, value: { type: "key", key: "${SECRET}-active" } },
+]));
+`);
+  const importLog = join(dir, "import.json");
+  const importBin = join(dir, "import");
+  writeFileSync(importBin, `#!${process.execPath}
+const fs=require('fs');
+fs.writeFileSync(process.env.IMPORT_LOG, fs.readFileSync(0,'utf8'));
+`);
+  chmodSync(importBin, 0o755);
+  const r = runLogin(bin, "openrouter", [importBin], { FAKE_LOG: log, IMPORT_LOG: importLog });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "copied\n");
+  const got = JSON.parse(readFileSync(importLog, "utf8"));
+  assert.equal(got.length, 1);
+  assert.equal(got[0].value.key, `${SECRET}-active`);
+  assertNoSecret(r, readFileSync(log, "utf8"));
   rmSync(dir, { recursive: true, force: true });
 });
