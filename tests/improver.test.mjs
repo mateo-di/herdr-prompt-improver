@@ -128,6 +128,16 @@ test("extractDraft rejects empty and Try placeholder composers", () => {
   assert.equal(extractDraft("claude", claude('❯ Try "fix lint errors"')), null);
 });
 
+test("extractDraft reads a Claude draft while a background shell hides the shift+tab hint", () => {
+  const withMode = (row, mode) => screen("───────────────────", row, "───────────────────",
+    "  Haiku 5.5 v2.1.356 /tmp/probe $0.02", mode);
+  for (const mode of ["  ⏵⏵ accept edits on · 1 shell", "  ⏵⏵ auto mode on · 1 shell", "  ⏸ manual mode on · 1 shell"]) {
+    assert.deepEqual(pick(extractDraft("claude", withMode("❯ fix it", mode))), { text: "fix it", lines: 1 }, mode);
+    assert.equal(readComposer("claude", withMode("❯ ", mode)).empty, true, mode);
+  }
+  assert.equal(extractDraft("claude", withMode("❯ fix it", "  the light is on · 1 shell")), null);
+});
+
 test("extractDraft supports a named-rule Claude composer", () => {
   const named = screen("───── Panel ─", "❯ glass draft", "  another line", "───────────────────",
     "  Opus 5.5 v2.1.308 /tmp/probe $0.00",
