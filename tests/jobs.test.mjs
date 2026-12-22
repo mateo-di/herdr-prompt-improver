@@ -41,18 +41,27 @@ test("transition is a synchronous claim: the second claimer loses", () => {
   assert.equal(s.transition("nope", ["running"], "error"), false);
 });
 
-test("the last registered runner wins and a stale token cannot clear it", () => {
+test("the last registered runner wins and closing an older one leaves it", () => {
   const s = createStore();
   const f1 = () => 1;
   const f2 = () => 2;
   const t1 = s.setRunner(f1);
   const t2 = s.setRunner(f2);
   assert.equal(s.runner(), f2);
-  assert.equal(s.clearRunner(t1), false);
+  assert.equal(s.clearRunner(t1), true);
   assert.equal(s.runner(), f2);
   assert.equal(s.clearRunner(t2), true);
   assert.equal(s.runner(), null);
   assert.equal(s.clearRunner(t2), false);
+});
+
+test("closing the newest window hands over to the one before it", () => {
+  const s = createStore();
+  const f1 = () => 1;
+  s.setRunner(f1);
+  const t2 = s.setRunner(() => 2);
+  assert.equal(s.clearRunner(t2), true);
+  assert.equal(s.runner(), f1);
 });
 
 test("version() grows with every change and not with reads", () => {
@@ -357,7 +366,7 @@ test("an older copy closing after a newer one registered ends only its own jobs"
   const old = add(s, { owner: "old" });
   s.setRunner();
   const fresh = add(s, { owner: "new" });
-  assert.equal(s.clearRunner(t1), false);
+  assert.equal(s.clearRunner(t1), true);
   settleOwned(s, "old");
   assert.equal(s.get(old.id).state, "error");
   assert.equal(s.get(fresh.id).state, "running");
