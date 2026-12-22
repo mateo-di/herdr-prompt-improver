@@ -9,6 +9,7 @@ export function resolve(specifier, context, nextResolve) {
 export const stub = {
   calls: [],
   execImpl: async () => ({ code: 1, stdout: "", stderr: "" }),
+  hcImpl: async () => ({ code: 0, stdout: "" }),
   readTextFileImpl: async () => {
     const e = new Error("ENOENT");
     e.code = "ENOENT";
@@ -21,6 +22,7 @@ export const stub = {
 export function reset(overrides = {}) {
   stub.calls = [];
   stub.execImpl = overrides.execImpl ?? (async () => ({ code: 1, stdout: "", stderr: "" }));
+  stub.hcImpl = overrides.hcImpl ?? (async () => ({ code: 0, stdout: "" }));
   stub.readTextFileImpl = overrides.readTextFileImpl ?? (async () => {
     const e = new Error("ENOENT");
     e.code = "ENOENT";
@@ -37,7 +39,7 @@ export async function exec(...args) {
 
 export async function hc(...args) {
   stub.calls.push({ fn: "hc", args });
-  return { code: 0, stdout: "" };
+  return stub.hcImpl(...args);
 }
 
 export function appHome() {

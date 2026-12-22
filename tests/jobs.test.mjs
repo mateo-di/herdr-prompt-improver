@@ -605,3 +605,12 @@ test("a late result on a job ended as interrupted replaces nothing", async () =>
   assert.equal(replaced, false);
   assert.equal(s.get(j.id).state, "error");
 });
+
+test("canInsert refuses prompts that hold pasted-text labels and insertJob explains why", async () => {
+  const s = createStore();
+  const j = add(s, { state: "ready", prompt: "fix [Pasted text #1 +2 lines] now" });
+  assert.equal(canInsert(s.get(j.id)), false);
+  const r = await insertJob(s, { composer: async () => ({ empty: true }), replace: async () => ({ ok: true }) }, j.id);
+  assert.equal(r.ok, false);
+  assert.equal(r.message, "This entry holds pasted text that is no longer in the composer; copy it instead.");
+});

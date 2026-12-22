@@ -51,6 +51,9 @@ import {
   claudeLoginStatusOk,
   parseClaude,
   ollamaConfig,
+  normalizePastedText,
+  pastedTextLabels,
+  pasteLabelProblem,
 } from "../mods/prompt-improver/improver.js";
 
 // ---------------------------------------------------------------------------
@@ -1674,5 +1677,56 @@ test("parseClaude accepts only a clean success result", () => {
     null,
   ]) {
     assert.throws(() => parseClaude(bad), /claude error:/);
+  }
+});
+
+test("normalizePastedText rebuilds split Claude pasted-text labels", () => {
+  assert.equal(normalizePastedText("see [Past ed text #1 +6 li\nnes] now"), "see [Pasted text #1 +6 lines] now");
+  assert.equal(normalizePastedText("[Pasted text #1 2 +3 4 li ne]"), "[Pasted text #12 +34 line]");
+  assert.equal(normalizePastedText("plain text"), "plain text");
+  assert.equal(normalizePastedText("[Image #1] [Pasted text #2]"), "[Image #1] [Pasted text #2]");
+});
+
+test("pastedTextLabels returns canonical labels in order and keeps duplicates", () => {
+  const text = "a [Pasted text #1 +6 lines] b [Past\ned text #2] c [Pasted text #1 +6 lines]";
+  assert.deepEqual(pastedTextLabels(text), ["[Pasted text #1 +6 lines]", "[Pasted text #2]", "[Pasted text #1 +6 lines]"]);
+  assert.deepEqual(pastedTextLabels("no labels"), []);
+});
+
+test("pasteLabelProblem allows Claude pasted text and refuses other cases", () => {
+  assert.equal(pasteLabelProblem("claude", "fix [Pasted text #1 +6 lines] please"), null);
+  assert.equal(pasteLabelProblem("codex", "fix [Pasted text #1] please"), "The draft has pasted content, which only works with Claude Code pasted text; nothing was sent.");
+  assert.equal(pasteLabelProblem("opencode", "fix [Pasted text #1] please"), "The draft has pasted content, which only works with Claude Code pasted text; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "look [Image #1]"), "The draft has an image or another attachment, which would be lost in a rewrite; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "see [Pasted text #1] and [PDF 1]"), "The draft has an image or another attachment, which would be lost in a rewrite; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "see [Truncated text #1 +20 lines]"), "The draft has an image or another attachment, which would be lost in a rewrite; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "[Pasted text #1 +6 lines]"), "The draft is only pasted text, so there is nothing to rewrite; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "  [Pasted text #1] \n [Pasted text #2]  "), "The draft is only pasted text, so there is nothing to rewrite; nothing was sent.");
+  assert.equal(pasteLabelProblem("claude", "plain text"), null);
+});
+
+test("rewriteWarnings report missing/extra pasted-text labels first and do not double-report them", () => {
+  const label = "[Pasted text #1 +6 lines]";
+  const missing = rewriteWarnings({ redactedDraft: `fix ${label} now`, redactedAgents: "", prompt: "fix now" });
+  assert.equal(missing[0], `Pasted text missing from the rewrite: ${label}.`);
+  assert.ok(!missing.some((w) => w.startsWith("Not in the rewrite:")));
+
+  const extra = rewriteWarnings({ redactedDraft: "fix now", redactedAgents: "", prompt: `fix ${label} now` });
+  assert.equal(extra[0], `Pasted text added or repeated by the rewrite: ${label}.`);
+  assert.ok(!extra.some((w) => w.startsWith("Added by the rewrite:")));
+
+  const dup = rewriteWarnings({ redactedDraft: `fix ${label} now`, redactedAgents: "", prompt: `fix ${label} ${label} now` });
+  assert.equal(dup[0], `Pasted text added or repeated by the rewrite: ${label}.`);
+
+  const kept = rewriteWarnings({ redactedDraft: `fix ${label} now`, redactedAgents: "", prompt: `fix ${label} now` });
+  assert.ok(!kept.some((w) => w.includes("Pasted text missing")));
+  assert.ok(!kept.some((w) => w.includes("Pasted text added or repeated")));
+});
+
+test("normalizePastedText is linear on malformed long input", () => {
+  for (const input of ["[Pasted text #" + "1 ".repeat(50000), "[ ".repeat(50000)]) {
+    const t0 = Date.now();
+    normalizePastedText(input);
+    assert.ok(Date.now() - t0 < 1000, `too slow for length ${input.length}`);
   }
 });
