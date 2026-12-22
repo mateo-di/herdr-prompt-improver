@@ -478,6 +478,14 @@ function runners(n = 2) {
   return { s, clock, fns, tokens };
 }
 
+// Time passes in 200 ms beats; the given runners beat on every step.
+function live(clock, s, tokens, ms) {
+  for (let spent = 0; spent < ms; spent += 200) {
+    clock.t += Math.min(200, ms - spent);
+    for (const t of tokens) s.beatRunner(t);
+  }
+}
+
 test("a runner that stopped beating is skipped for the one before it, and returns on its next beat", () => {
   const { s, clock, fns, tokens } = runners();
   assert.equal(s.runner(), fns[1]);
@@ -503,8 +511,7 @@ test("a plain beat does not bump the version, a change of runner does, so the su
   s.beatRunner(tokens[0]);
   s.beatRunner(tokens[1]);
   assert.equal(s.version(), v);
-  clock.t += RUNNER_STALE_MS + 1;
-  s.beatRunner(tokens[0]);
+  live(clock, s, [tokens[0]], RUNNER_STALE_MS + 1);
   assert.equal(s.version(), v + 1, "the older copy took over");
   s.beatRunner(tokens[0]);
   assert.equal(s.version(), v + 1);
@@ -516,8 +523,7 @@ test("a job handed to a dead runner is noticed by the survivor, and an unclaimed
   const { s, clock, fns, tokens } = runners();
   const j = add(s, { request: { terminal: "t1" } });
   let seen = s.version();
-  clock.t += RUNNER_STALE_MS + 1;
-  s.beatRunner(tokens[0]);
+  live(clock, s, [tokens[0]], RUNNER_STALE_MS + 1);
   assert.notEqual(s.version(), seen);
   assert.equal(s.runner(), fns[0]);
   assert.equal(s.get(j.id).claim, false);
@@ -534,4 +540,68 @@ test("a claimed running job is not expired by the unclaimed limit", () => {
   clock.t += UNCLAIMED_LIMIT_MS * 10;
   assert.equal(expireJobs(s, clock.t), 0);
   assert.equal(s.get(j.id).state, "running");
+});
+
+const claimed = (s, owner) => {
+  const j = add(s, { request: { terminal: "t1" } });
+  s.transition(j.id, ["running"], "running", { claim: true, owner });
+  return j;
+};
+const copies = () => {
+  const clock = { t: 1000 };
+  const s = createStore({ now: () => clock.t });
+  const a = s.setRunner(() => "A", "A");
+  const b = s.setRunner(() => "B", "B");
+  return { s, clock, a, b };
+};
+
+test("a claimed job of a vanished owner ends as interrupted while another copy beats", () => {
+  const { s, clock, a } = copies();
+  const j = claimed(s, "B");
+  live(clock, s, [a], RUNNER_STALE_MS + 1);
+  assert.equal(expireJobs(s, clock.t), 1);
+  assert.deepEqual([s.get(j.id).state, s.get(j.id).reason], ["error", "Improving was interrupted, so your draft was not touched."]);
+});
+
+test("a claimed job of a live owner is not ended however long it runs", () => {
+  const { s, clock, a, b } = copies();
+  const j = claimed(s, "B");
+  live(clock, s, [a, b], 10 * 60 * 1000);
+  assert.equal(expireJobs(s, clock.t), 0);
+  assert.equal(s.get(j.id).state, "running");
+});
+
+test("a claimed job whose owner has no runner entry, or no owner, is left alone", () => {
+  const { s, clock, a } = copies();
+  const x = claimed(s, "gone");
+  const y = claimed(s, null);
+  live(clock, s, [a], RUNNER_STALE_MS * 3);
+  assert.equal(expireJobs(s, clock.t), 0);
+  assert.deepEqual([s.get(x.id).state, s.get(y.id).state], ["running", "running"]);
+});
+
+test("after a gap in all beats the first copy to wake does not end the other's job, until another stale period passes", () => {
+  const { s, clock, a, b } = copies();
+  const j = claimed(s, "B");
+  clock.t += 10 * 60 * 1000; // a suspend
+  s.beatRunner(a);
+  assert.equal(expireJobs(s, clock.t), 0);
+  s.beatRunner(b);
+  live(clock, s, [a, b], RUNNER_STALE_MS * 2);
+  assert.equal(expireJobs(s, clock.t), 0, "B is beating again");
+  live(clock, s, [a], RUNNER_STALE_MS + 1);
+  assert.equal(expireJobs(s, clock.t), 1, "B never beat again");
+  assert.equal(s.get(j.id).state, "error");
+});
+
+test("a late result on a job ended as interrupted replaces nothing", async () => {
+  const { s, clock, a } = copies();
+  const j = claimed(s, "B");
+  live(clock, s, [a], RUNNER_STALE_MS + 1);
+  expireJobs(s, clock.t);
+  let replaced = false;
+  const r = await settleJob(s, { replace: async () => (replaced = true), persist() {} }, j.id, input());
+  assert.equal(r, null);
+  assert.equal(replaced, false);
+  assert.equal(s.get(j.id).state, "error");
 });
