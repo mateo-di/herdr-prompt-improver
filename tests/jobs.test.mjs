@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  createStore, STATES, RESTARTED, originalPreview, entryNotes, canUndo, canInsert, holdReason, settleJob, undoJob, insertJob, settleOwned, expireJobs, APPLY_LIMIT_MS,
+  createStore, STATES, RESTARTED, originalPreview, entryNotes, canUndo, canInsert, holdReason, settleJob, undoJob, insertJob, settleOwned, expireJobs, APPLY_LIMIT_MS, RUNNER_STALE_MS, UNCLAIMED_LIMIT_MS,
 } from "../mods/prompt-improver/jobs.js";
 
 const add = (s, over = {}) => s.add({ terminal: "t1", kind: "claude", label: "repo", original: "draft", state: "running", ...over });
@@ -468,4 +468,70 @@ test("a replacement that finds the terminal changed to another agent leaves the 
   const j = add(s);
   const r = await settleJob(s, { replace: async () => ({ ok: false, stale: true, message: "That terminal no longer runs claude; nothing was changed." }), persist() {} }, j.id, input());
   assert.deepEqual([r, s.get(j.id).state, s.get(j.id).reason], ["ready", "ready", "That terminal no longer runs claude; nothing was changed."]);
+});
+
+function runners(n = 2) {
+  const clock = { t: 1000 };
+  const s = createStore({ now: () => clock.t });
+  const fns = Array.from({ length: n }, (_, i) => () => i);
+  const tokens = fns.map((f) => s.setRunner(f));
+  return { s, clock, fns, tokens };
+}
+
+test("a runner that stopped beating is skipped for the one before it, and returns on its next beat", () => {
+  const { s, clock, fns, tokens } = runners();
+  assert.equal(s.runner(), fns[1]);
+  clock.t += RUNNER_STALE_MS - 1;
+  s.beatRunner(tokens[0]);
+  assert.equal(s.runner(), fns[1]);
+  clock.t += 2;
+  assert.equal(s.runner(), fns[0]);
+  s.beatRunner(tokens[1]);
+  assert.equal(s.runner(), fns[1]);
+});
+
+test("with every runner silent there is none", () => {
+  const { s, clock } = runners();
+  clock.t += RUNNER_STALE_MS + 1;
+  assert.equal(s.runner(), null);
+});
+
+test("a plain beat does not bump the version, a change of runner does, so the survivor picks up", () => {
+  const { s, clock, tokens } = runners();
+  const v = s.version();
+  clock.t += 100;
+  s.beatRunner(tokens[0]);
+  s.beatRunner(tokens[1]);
+  assert.equal(s.version(), v);
+  clock.t += RUNNER_STALE_MS + 1;
+  s.beatRunner(tokens[0]);
+  assert.equal(s.version(), v + 1, "the older copy took over");
+  s.beatRunner(tokens[0]);
+  assert.equal(s.version(), v + 1);
+  s.beatRunner(tokens[1]);
+  assert.equal(s.version(), v + 2, "the newer one came back");
+});
+
+test("a job handed to a dead runner is noticed by the survivor, and an unclaimed one expires", () => {
+  const { s, clock, fns, tokens } = runners();
+  const j = add(s, { request: { terminal: "t1" } });
+  let seen = s.version();
+  clock.t += RUNNER_STALE_MS + 1;
+  s.beatRunner(tokens[0]);
+  assert.notEqual(s.version(), seen);
+  assert.equal(s.runner(), fns[0]);
+  assert.equal(s.get(j.id).claim, false);
+  clock.t += UNCLAIMED_LIMIT_MS;
+  assert.equal(expireJobs(s, clock.t), 1);
+  assert.equal(s.get(j.id).state, "error");
+  assert.match(s.get(j.id).reason, /never started.*not touched/);
+});
+
+test("a claimed running job is not expired by the unclaimed limit", () => {
+  const { s, clock } = runners(1);
+  const j = add(s, { request: { terminal: "t1" } });
+  s.transition(j.id, ["running"], "running", { claim: true });
+  clock.t += UNCLAIMED_LIMIT_MS * 10;
+  assert.equal(expireJobs(s, clock.t), 0);
+  assert.equal(s.get(j.id).state, "running");
 });
