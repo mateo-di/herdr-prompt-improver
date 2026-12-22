@@ -14,7 +14,7 @@ const bracketed = (s) => `\x1b[200~${s}\x1b[201~`;
 
 // A fake `herdr-core` that speaks the framed protocol (9-byte header: channel
 // u32, kind u8, length u32) and records every request and input frame.
-const FAKE = `#!/usr/bin/env node
+const FAKE = `#!${process.execPath}
 const fs = require("fs");
 const log = (o) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(o) + "\\n");
 log({ argv: process.argv.slice(2) });
