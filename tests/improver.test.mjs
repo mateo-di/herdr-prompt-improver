@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   agentKind,
   extractDraft,
@@ -1136,6 +1137,14 @@ test("the backend selects codex only on explicit opt-in and validates the file",
   }
   // "{}" used to be refused; replace and history are allowed keys now, so it is the defaults.
   assert.equal(parseMachineConfig("{}").backend, "opencode");
+});
+
+// The model copies the shape of the format block and the examples.
+test("the rewriter prompt never shows a rewrite with questions", () => {
+  const file = new URL("../mods/prompt-improver/rewriter/.xdg/opencode/agents/prompt-rewriter.md", import.meta.url);
+  const shown = [...readFileSync(file, "utf8").matchAll(/<rewritten_prompt>\n([\s\S]*?)<\/rewritten_prompt>/g)].map((m) => m[1]);
+  assert.equal(shown.length, 3);
+  for (const text of shown) assert.doesNotMatch(text, /\?|open questions/i);
 });
 
 test("rewriteInstructions returns only the body after the front matter", () => {
