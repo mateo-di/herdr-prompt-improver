@@ -192,10 +192,8 @@ export async function runRewrite(dir, settings, message, backend) {
         if (!login || login.code !== 0) return { error: "Could not copy the opencode login for this provider." };
         const state = String(login.stdout ?? "").trim();
         if (state === "oauth") {
-          if (provider === "openai") {
-            return { error: "This provider is signed in with OAuth, which the improver does not copy. Set backend codex for OpenAI." };
-          }
-          return { error: "This provider is signed in with OAuth, which the improver does not copy." };
+          const hint = provider === "openai" ? " Set backend codex for OpenAI." : "";
+          return { error: `This provider is signed in with OAuth, which the improver does not copy.${hint}` };
         }
         if (state === "copied") db = `${tmp}/run.db`;
         else if (state === "none") loginNone = true;
@@ -234,8 +232,7 @@ export async function runRewrite(dir, settings, message, backend) {
       error: `opencode failed (${how})${note ? `: ${note}` : ""}. Check that opencode run -m ${settings.model} works in a shell${vertexHint}.${loginHint}`,
     };
   } catch {
-    const name = backend === "codex" ? "codex" : backend === "claude" ? "claude" : "opencode";
-    return { error: `Could not start ${name}.` };
+    return { error: `Could not start ${backend === "codex" || backend === "claude" ? backend : "opencode"}.` };
   } finally {
     if (isPrivateTempDir(tmp)) await exec("rm", ["-rf", "--", tmp], { timeout: 5000 }).catch(() => {});
   }
