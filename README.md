@@ -22,7 +22,7 @@ Symlink `mods/prompt-improver` into `~/.config/herdr-app/mods/`, or get it throu
 In `mods/prompt-improver/mod.json`, under `settings`:
 
 - `model`: opencode model id (default `google-vertex/gemini-4-neon`)
-- `timeout_ms`: how long to wait for the rewrite (default 45000)
+- `timeout_ms`: how long to wait for the rewrite (default 120000)
 - `max_draft_chars`: longer drafts are refused, not truncated (default 8000)
 - `opencode`: the opencode command name or an absolute path (default `opencode`). A mise shim is resolved to the real binary automatically, because the private config dir hides mise's own config from the shim; for other version-manager shims, set the absolute path
 - `vertex_project`, `vertex_location`: passed to opencode as `GOOGLE_CLOUD_PROJECT` and `GOOGLE_VERTEX_LOCATION`; an empty value falls back to `provider["google-vertex"].options.project` / `.location` in `~/.config/opencode/opencode.json`, and then to the inherited environment (default empty)
