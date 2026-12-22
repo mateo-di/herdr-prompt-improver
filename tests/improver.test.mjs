@@ -1451,3 +1451,12 @@ test("the OpenCode clipping threshold matches the measured caps", () => {
     assert.equal(readComposer("opencode", screen(H, cap - 1))?.clipped, false, `height ${H} below ${cap}`);
   }
 });
+
+import { focusedTerminal } from "../mods/prompt-improver/improver.js";
+
+test("focusedTerminal is the terminal that has focus, never the agent a block shows", () => {
+  assert.equal(focusedTerminal({ agent: "t1", terminal: "t4", shown: null }), "t4");
+  assert.equal(focusedTerminal({ agent: "t1", terminal: "t4", shown: "t5" }), "t5");
+  assert.equal(focusedTerminal({ agent: "t1", terminal: null, shown: null }), null);
+  assert.equal(focusedTerminal(null), null);
+});
