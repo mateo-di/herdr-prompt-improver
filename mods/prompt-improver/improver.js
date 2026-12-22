@@ -14,7 +14,8 @@ const CLAUDE_FOOTER = /(?:\(shift\+tab\s*$|shift\+tab to cycle|\? for shortcuts|
 const CLAUDE_PASTE_FOOTER = /^\s*paste again to expand\s*$/i;
 // The mode row. A background shell takes the place of its shift+tab hint, and the
 // agents hint goes once there is a draft, so the mode itself has to be enough.
-const CLAUDE_MODE_FOOTER = /^\s*(?:⏵⏵|⏸)\s+(?:[a-z]+\s+){1,2}on(?:\s|$)/i;
+const CLAUDE_MODE_FOOTER =
+  /^\s*(?:⏵⏵|⏸)\s+(?:accept edits|auto mode|bypass permissions|don['’]t ask|manual mode|plan mode) on(?:\s+·|\s*$)/;
 const CLAUDE_FOOTERS = [CLAUDE_FOOTER, CLAUDE_PASTE_FOOTER, CLAUDE_MODE_FOOTER];
 const CODEX_FOOTER = /(?:\? for shortcuts|← for agents|tab to queue message|context \d+% used|\d+% context left)/i;
 const CODEX_MODEL_LINE = /^\s*(?:gpt-[\w.-]+|codex[\w.-]*|o[134](?:-[\w.-]+)?)\b.*\s·\s/i;
