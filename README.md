@@ -67,7 +67,7 @@ Create `~/.config/herdr-app/prompt-improver.json` (in `appHome()`, outside the l
 
 #### Claude
 
-- claude runs as `claude -p` with tools, MCP, slash commands, session persistence and chrome disabled, safe mode with no tools, and `--output-format json`. Anthropic/Claude provider env vars are unset. Before exec the mod checks `claude auth status --json` and proceeds only for a first-party Claude subscription login (`claude.ai`). The mod never runs login/logout.
+- claude runs as `claude -p` with tools, MCP, slash commands, session persistence and chrome disabled, safe mode with no tools, and `--output-format json`. Anthropic/Claude provider env vars are unset, and thinking is off (`MAX_THINKING_TOKENS=0`) to keep rewrites fast. Before exec the mod checks `claude auth status --json` and proceeds only for a first-party Claude subscription login (`claude.ai`). The mod never runs login/logout.
 - The rewriter body is the system prompt for claude and developer instructions for codex. The redacted repository/AGENTS.md/draft message is the separate user prompt.
 
 ## Safety

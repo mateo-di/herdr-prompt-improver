@@ -1624,6 +1624,7 @@ test("claudeCommand builds the env-sanitized argv", () => {
   }
   const bin = args.indexOf("claude");
   assert.ok(bin > 0);
+  assert.equal(args[bin - 1], "MAX_THINKING_TOKENS=0");
   assert.deepEqual(args.slice(bin + 1, bin + 4), ["-p", "--safe-mode", "--tools"]);
   assert.equal(args[bin + 4], "");
   assert.ok(args.includes("--strict-mcp-config"));

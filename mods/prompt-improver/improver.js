@@ -1094,7 +1094,8 @@ const CLAUDE_UNSET_ENV = [
 export function claudeEnvCommand(bin, rest) {
   const args = [];
   for (const name of CLAUDE_UNSET_ENV) args.push("-u", name);
-  args.push(bin, ...rest);
+  // `--effort low` still thinks on ambiguous drafts; a rewrite has to be fast.
+  args.push("MAX_THINKING_TOKENS=0", bin, ...rest);
   return { command: "env", args };
 }
 
