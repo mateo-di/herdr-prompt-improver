@@ -513,3 +513,74 @@ test("Esc during the clipboard flush wait aborts before pasting and restores sec
   assert.equal(mid.state.clipboard, "old");
   assert.equal(ticks, 1);
 });
+
+test("a prompt with a pasted-text label expands a collapsed paste before restoring the clipboard", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const chip = claudeScreen("❯ [Pasted text #2 +3 lines]");
+  const expanded = claudeScreen("❯ [Pasted text #1 +2 lines]", "  fix this");
+  let pastes = 0;
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip, chip, expanded], clipboard: "old" });
+  const run = deps.run;
+  deps.run = (name, args) => { if (name === "terminal.paste") pastes++; return run(name, args); };
+  const r = await insertRewrite(deps, { ...job, prompt });
+  assert.equal(r.ok, true);
+  assert.equal(pastes, 2);
+  assert.equal(state.clipboard, "old");
+});
+
+test("a prompt with a pasted-text label fails when the paste stays collapsed", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const chip = claudeScreen("❯ [Pasted text #2 +3 lines]");
+  let pastes = 0;
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip], clipboard: "old" });
+  const run = deps.run;
+  deps.run = (name, args) => { if (name === "terminal.paste") pastes++; return run(name, args); };
+  const r = await insertRewrite(deps, { ...job, prompt });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /stayed collapsed/);
+  assert.equal(pastes, 2);
+  assert.equal(state.clipboard, prompt);
+});
+
+test("a prompt starting with a pasted-text label is not accepted while only a chip shows", async () => {
+  const prompt = "[Pasted text #1 +2 lines] fix this";
+  const chip = claudeScreen("❯ [Pasted text #2 +3 lines]");
+  const expanded = claudeScreen("❯ [Pasted text #1 +2 lines] fix this");
+  let pastes = 0;
+  const { deps } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip, expanded] });
+  const run = deps.run;
+  deps.run = (name, args) => { if (name === "terminal.paste") pastes++; return run(name, args); };
+  const r = await insertRewrite(deps, { ...job, prompt });
+  assert.equal(r.ok, true);
+  assert.equal(pastes, 2);
+});
+
+test("a collapsed labeled paste stops when focus is lost before the second paste", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const chip = claudeScreen("❯ [Pasted text #2 +3 lines]");
+  let pastes = 0;
+  const { deps, log } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip], clipboard: "old" });
+  const run = deps.run;
+  deps.run = (name, args) => { if (name === "terminal.paste") pastes++; return run(name, args); };
+  deps.focused = () => (pastes >= 1 ? { terminal: "t2", shown: null } : { terminal: "t1", shown: null });
+  const r = await insertRewrite(deps, { ...job, prompt });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /stayed collapsed/);
+  assert.equal(pastes, 1);
+  const focusAfterPaste = log.filter(([n], i) => n === "pane.focus" && log.slice(0, i).some(([m]) => m === "terminal.paste"));
+  assert.deepEqual(focusAfterPaste, []);
+});
+
+test("a collapsed labeled paste stops when the clipboard changed before the second paste", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const chip = claudeScreen("❯ [Pasted text #2 +3 lines]");
+  let pastes = 0;
+  const { deps, state } = setup({ screens: [draftScreen, emptyScreen, emptyScreen, chip], clipboard: "old" });
+  const run = deps.run;
+  deps.run = (name, args) => { if (name === "terminal.paste") pastes++; return run(name, args); };
+  deps.readClipboard = () => (pastes >= 1 ? "someone else" : state.clipboard);
+  const r = await insertRewrite(deps, { ...job, prompt });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /stayed collapsed/);
+  assert.equal(pastes, 1);
+});

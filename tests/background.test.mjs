@@ -6,18 +6,21 @@ import { readComposer, CLEAR_FRAME, toBase64 } from "../mods/prompt-improver/imp
 
 function screenText(kind, text) {
   if (kind === "opencode") {
+    const lines = text ? text.split("\n") : [""];
     return [
-      text ? `  ┃  ${text}` : "  ┃",
+      ...lines.map((l) => (l ? `  ┃  ${l}` : "  ┃")),
       "  ┃  Build auto · Gemini 4 Neon Vertex",
       "  ╹" + "▀".repeat(38),
       "     tab agents  ctrl+p commands",
     ].join("\n");
   }
   if (kind === "codex") {
-    return [text ? `› ${text}` : "› ", "  GPT-6.2-Sol medium · /tmp/probe", "             ⚠ 3 warnings · f2 to view"].join("\n");
+    const lines = text ? text.split("\n") : [""];
+    return [...lines.map((l, i) => (i ? `  ${l}` : (l ? `› ${l}` : "› "))), "  GPT-6.2-Sol medium · /tmp/probe", "             ⚠ 3 warnings · f2 to view"].join("\n");
   }
+  const lines = text ? text.split("\n") : [""];
   return [
-    "output above", "───────────────────", text ? `❯ ${text}` : "❯ ", "───────────────────",
+    "output above", "───────────────────", ...lines.map((l, i) => (i ? `  ${l}` : (l ? `❯ ${l}` : "❯ "))), "───────────────────",
     "  Opus 5.5 v2.1.308 /tmp/probe $0.00", "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents",
   ].join("\n");
 }
@@ -30,7 +33,7 @@ const unwrap = (chunk) => chunk.slice("\x1b[200~".length, -"\x1b[201~".length);
 // (Infinity: never). `transient`: reads, right after the clear, that fail.
 function setup({
   kind = "claude", draft = "fix it now", clearAfter = 12, transient = 0, ignorePaste = false,
-  chips = false, doubleFirst = false, doubleAlways = false, failSend = [], flapOnce = false,
+  chips = false, chipsStuck = false, doubleFirst = false, doubleAlways = false, failSend = [], flapOnce = false,
 } = {}) {
   const s = { text: draft, clearFrames: 0, sends: [], pastes: [], reads: 0, readsAfterClear: 0, cleared: false, glitch: transient };
   const deps = {
@@ -62,6 +65,7 @@ function setup({
         s.pastes.push(text);
         if (ignorePaste) continue;
         if (chips && !s.text.includes("[Pasted")) s.text = CHIP;
+        else if (chips && chipsStuck) s.text = CHIP;
         else if (chips) s.text = text;
         else s.text = doubleAlways || (doubleFirst && s.pastes.length === 1) ? text + text : text;
       }
@@ -387,4 +391,52 @@ test("past the deadline before the paste, only the original goes back, within th
   assert.equal(s.sends.length, 2);
   assert.deepEqual(s.pastes, ["fix it now"]);
   assert.ok(clock.t < APPLY_LIMIT_MS, `took ${clock.t}`);
+});
+
+test("a prompt with a pasted-text label expands instead of being accepted as a chip", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const { deps, s } = setup({ chips: true });
+  const r = await replaceInBackground(deps, job({ prompt }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(s.pastes, [prompt, prompt]);
+});
+
+test("a prompt with a pasted-text label fails when the chip never expands", async () => {
+  const prompt = "[Pasted text #1 +2 lines]\nfix this";
+  const { deps, s } = setup({ chips: true, chipsStuck: true });
+  const r = await replaceInBackground(deps, job({ prompt }));
+  assert.equal(r.ok, false);
+  assert.match(r.message, /stayed collapsed/);
+  assert.deepEqual(s.pastes, [prompt, prompt]);
+});
+
+test("restore expands a collapsed original that holds a pasted-text label", async () => {
+  const original = "[Pasted text #1 +2 lines] fix this";
+  const { deps, s } = setup({ draft: original, chips: true, failSend: [2] });
+  const r = await replaceInBackground(deps, job({ draft: { text: original, layout: original }, prompt: "REWRITE" }));
+  assert.equal(r.ok, false);
+  assert.match(r.message, /The original draft was put back\./);
+  assert.deepEqual(s.pastes, [original, original]);
+});
+
+test("restore reports when an original with a pasted-text label stays collapsed", async () => {
+  const original = "[Pasted text #1 +2 lines] fix this";
+  const { deps } = setup({ draft: original, chips: true, chipsStuck: true, failSend: [2] });
+  const r = await replaceInBackground(deps, job({ draft: { text: original, layout: original }, prompt: "REWRITE" }));
+  assert.equal(r.ok, false);
+  assert.match(r.message, /The original draft is collapsed, so its pasted text would be lost if you send it\./);
+});
+
+test("restore does not report collapsed when the composer cannot be read after restore paste", async () => {
+  const original = "[Pasted text #1 +2 lines] fix this";
+  const { deps, s } = setup({ draft: original, chips: true, chipsStuck: true, failSend: [2] });
+  const readScreen = deps.readScreen;
+  deps.readScreen = async () => {
+    if (s.pastes.length >= 1) return null;
+    return readScreen();
+  };
+  const r = await replaceInBackground(deps, job({ draft: { text: original, layout: original }, prompt: "REWRITE" }));
+  assert.equal(r.ok, false);
+  assert.doesNotMatch(r.message, /collapsed/);
+  assert.match(r.message, /The original draft was put back\./);
 });

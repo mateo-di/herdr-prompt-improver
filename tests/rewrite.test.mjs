@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 
 import { stub, reset } from "./herdr-stub.mjs";
 
-const { loadSettings, runRewrite, loadBackend, saveChoice } = await import("../mods/prompt-improver/rewrite.js");
-const { CLAUDE_DEFAULT_MODEL } = await import("../mods/prompt-improver/improver.js");
+const { loadSettings, runRewrite, loadBackend, saveChoice, rewriteDraft } = await import("../mods/prompt-improver/rewrite.js");
+const { CLAUDE_DEFAULT_MODEL, readComposer } = await import("../mods/prompt-improver/improver.js");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..");
@@ -62,10 +62,11 @@ function mkExec({ tmp, files = {}, pyReal = [], handlers = {} }) {
   };
 }
 
-function setup({ appHomeValue, homeValue, files = {}, execImpl }) {
+function setup({ appHomeValue, homeValue, files = {}, execImpl, hcImpl }) {
   reset({
     appHomeValue,
     homeValue,
+    hcImpl,
     readTextFileImpl: async (path) => {
       if (Object.hasOwn(files, path)) return files[path];
       const e = new Error("ENOENT");
@@ -403,5 +404,265 @@ test("saveChoice then loadBackend/loadSettings preserves backend/model and keeps
     else if (choice.backend === "claude" && choice.model) assert.equal(settings.model, choice.model);
     else if (choice.backend === "opencode") assert.equal(settings.model, choice.model);
   }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const screenJson = (...lines) => JSON.stringify({ complete: true, how: "screen", text: lines.join("\n") });
+const claudeScreen = (...lines) => ({
+  code: 0,
+  stdout: screenJson("───────────────────", ...lines, "───────────────────",
+    "  Opus 5.5 v2.1.308 /tmp/probe $0.00",
+    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents"),
+});
+
+test("rewriteDraft normalizes a wrapped Claude pasted-text label and keeps raw draft", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix [Past", "  ed text #1 +6 lines] please");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  let sentMessage = "";
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            sentMessage = args[args.length - 1];
+            return { code: 0, stdout: '{"type":"text","part":{"text":"<rewritten_prompt>fix [Pasted text #1 +6 lines] please</rewritten_prompt>"}}\n', stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const raw = readComposer("claude", screen);
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, undefined);
+  assert.equal(r.draft.text, raw.text);
+  assert.match(r.laid, /\[Pasted text #1 \+6 lines\]/);
+  assert.match(sentMessage, /<draft>fix \[Pasted text #1 \+6 lines\] please<\/draft>/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft warns first when the rewrite drops a pasted-text label", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix [Pasted text #1 +6 lines] please");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            return { code: 0, stdout: '{"type":"text","part":{"text":"<rewritten_prompt>fix this please</rewritten_prompt>"}}\n', stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, undefined);
+  assert.match(r.warnings[0], /^Pasted text missing from the rewrite:/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft refuses image chips before running the model", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const screen = claudeScreen("❯ look [Image #1]");
+  let modelRan = false;
+  setup({
+    appHomeValue: dir, homeValue: homeDir,
+    files: { [`${MOD}/mod.json`]: MANIFEST() },
+    execImpl: mkExec({
+      tmp: join(dir, "tmp"),
+      handlers: {
+        env: async (args) => { if (args.includes("run")) modelRan = true; return { code: 0, stdout: "", stderr: "" }; },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.match(r.error, /image or another attachment/);
+  assert.equal(modelRan, false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft normalizes pasted-text labels in the model answer", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix [Pasted text #1 +6 lines] [Pasted text #2]");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            return { code: 0, stdout: JSON.stringify({ type: "text", part: { text: "<rewritten_prompt>fix [Pasted text #1\n+6 lines] [pasted text #2]</rewritten_prompt>" } }) + "\n", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, undefined);
+  assert.equal(r.parsed.prompt, "fix [Pasted text #1 +6 lines] [Pasted text #2]");
+  assert.deepEqual(r.warnings, []);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft refuses a model answer that is only pasted text", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix [Pasted text #1 +6 lines] please");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            return { code: 0, stdout: '{"type":"text","part":{"text":"<rewritten_prompt>[Pasted text #1 +6 lines]</rewritten_prompt>"}}\n', stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, "The model's answer could not be used: it is only pasted text.");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft refuses a model answer that invents an attachment label", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix [Pasted text #1 +6 lines] please");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            return { code: 0, stdout: JSON.stringify({ type: "text", part: { text: "<rewritten_prompt>fix [Pasted text #1 +6 lines] [Image #1]</rewritten_prompt>" } }) + "\n", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, "The model's answer could not be used: it holds an attachment label.");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft ignores label-like model text when the draft had no pasted-text label", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const tmp = join(dir, "prompt-improver.TstRun1234");
+  const screen = claudeScreen("❯ fix this please");
+  const files = {
+    [`${MOD}/mod.json`]: MANIFEST(),
+    [`${MOD}/rewriter/.xdg/opencode/agents/prompt-rewriter.md`]: "---\nname: x\n---\nBody",
+  };
+  setup({
+    appHomeValue: dir, homeValue: homeDir, files,
+    execImpl: mkExec({
+      tmp, files,
+      handlers: {
+        env: async (args) => {
+          if (args.includes("run")) {
+            return { code: 0, stdout: JSON.stringify({ type: "text", part: { text: "<rewritten_prompt>fix [Pasted text #1] please</rewritten_prompt>" } }) + "\n", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, undefined);
+  assert.equal(r.parsed.prompt, "fix [Pasted text #1] please");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rewriteDraft refuses when redaction swallows a pasted-text label", async () => {
+  const dir = makeTmp();
+  const homeDir = join(dir, "home");
+  const screen = claudeScreen("❯ password: [Pasted text #1 +6 lines]");
+  let modelRan = false;
+  setup({
+    appHomeValue: dir, homeValue: homeDir,
+    files: { [`${MOD}/mod.json`]: MANIFEST() },
+    execImpl: mkExec({
+      tmp: join(dir, "tmp"),
+      handlers: {
+        env: async (args) => { if (args.includes("run")) modelRan = true; return { code: 0, stdout: "", stderr: "" }; },
+      },
+    }),
+    hcImpl: async () => screen,
+  });
+  const r = await rewriteDraft({ sleep: () => new Promise(() => {}) }, {
+    terminal: "t1", kind: "claude", cwd: "", backend: "opencode",
+    settings: { model: "google-vertex/gemini-4-neon", opencode: "opencode", timeout_ms: 120000, max_draft_chars: 8000, agents_md_chars: 4000, vertex_project: "p", vertex_location: "l" },
+  });
+  assert.equal(r.error, "A pasted text label looks like a secret where it stands; put a word before it and try again. Nothing was sent.");
+  assert.equal(modelRan, false);
   rmSync(dir, { recursive: true, force: true });
 });

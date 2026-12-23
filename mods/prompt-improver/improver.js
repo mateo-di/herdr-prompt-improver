@@ -117,6 +117,48 @@ export const pasteChips = (text) => String(text).match(PASTE_CHIP) ?? [];
 const PASTED_LABEL = /\[(?:\.\.\.)?(?:Pastedtext#\d|Truncatedtext#\d|PastedContent\d|Pasted~\d|Image#?\d|(?:PDF|Video)\d|SVG:)/i;
 export const hasPasteChip = (text) => PASTED_LABEL.test(String(text ?? "").replace(/\s+/g, ""));
 
+const flex = (s) => [...s].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");
+const DIGITS1 = "(?=(\\d(?:\\s*\\d)*))\\1";
+const DIGITS2 = "(?=(\\d(?:\\s*\\d)*))\\2";
+const PASTED_TEXT_LABEL_RE = new RegExp(
+  "\\[" + flex("Pasted") + "\\s*" + flex("text") + "\\s*" + flex("#") + "\\s*" + DIGITS1
+  + "(?:\\s*" + flex("+") + "\\s*" + DIGITS2 + "\\s*" + flex("line") + "(" + flex("s") + ")?)?"
+  + "\\s*\\]",
+  "gi",
+);
+const PASTED_TEXT_CANONICAL_RE = /\[Pasted text #\d+(?: \+\d+ lines?)?\]/g;
+const stripLabels = (t) => normalizePastedText(String(t ?? "")).replace(PASTED_TEXT_CANONICAL_RE, " ");
+
+export function normalizePastedText(text) {
+  if (typeof text !== "string") return text;
+  return text.replace(PASTED_TEXT_LABEL_RE, (_m, n, m, s) => {
+    const N = n.replace(/\s+/g, "");
+    if (m == null) return `[Pasted text #${N}]`;
+    const M = m.replace(/\s+/g, "");
+    return `[Pasted text #${N} +${M} ${s ? "lines" : "line"}]`;
+  });
+}
+
+export function pastedTextLabels(text) {
+  return normalizePastedText(String(text ?? "")).match(PASTED_TEXT_CANONICAL_RE) ?? [];
+}
+
+export function pasteLabelProblem(kind, text) {
+  const raw = String(text ?? "");
+  if (!hasPasteChip(raw)) return null;
+  if (agentKind(kind) !== "claude") {
+    return "The draft has pasted content, which only works with Claude Code pasted text; nothing was sent.";
+  }
+  const without = stripLabels(raw);
+  if (hasPasteChip(without)) {
+    return "The draft has an image or another attachment, which would be lost in a rewrite; nothing was sent.";
+  }
+  if (without.trim() === "") {
+    return "The draft is only pasted text, so there is nothing to rewrite; nothing was sent.";
+  }
+  return null;
+}
+
 export function agentKind(app) {
   if (app === "claude" || app === "claude-code") return "claude";
   if (app === "codex") return "codex";
@@ -664,15 +706,26 @@ export function unknownPlaceholders(input, output) {
 // secret reaches the preview.
 export function rewriteWarnings({ redactedDraft, redactedAgents, prompt }) {
   const warnings = [];
+  const draftLabels = pastedTextLabels(redactedDraft);
+  const promptLabels = pastedTextLabels(prompt);
+  const rest = [...promptLabels];
+  const missingLabels = [];
+  for (const l of draftLabels) {
+    const i = rest.indexOf(l);
+    if (i >= 0) rest.splice(i, 1);
+    else missingLabels.push(l);
+  }
+  if (missingLabels.length) warnings.push(`Pasted text missing from the rewrite: ${missingLabels.join(", ")}.`);
+  if (rest.length) warnings.push(`Pasted text added or repeated by the rewrite: ${rest.join(", ")}.`);
   const secrets = new Set(redactedDraft.match(/\[\[SECRET_\d+\]\]/g) ?? []).size;
   if (secrets > 0) warnings.push(`${secrets} secret(s) were hidden from the model and will be restored on insert.`);
   const unknown = unknownPlaceholders(redactedDraft, prompt);
   if (unknown.length) warnings.push(`The rewrite added secret placeholders (${unknown.join(", ")}); Enter will refuse.`);
   const lostPlaceholders = missingPlaceholders(redactedDraft, prompt);
   if (lostPlaceholders.length) warnings.push(`Secret placeholder(s) missing from the rewrite: ${lostPlaceholders.join(", ")}.`);
-  const lost = missingLiterals(redactedDraft, prompt);
+  const lost = missingLiterals(stripLabels(redactedDraft), stripLabels(prompt));
   if (lost.length) warnings.push(`Not in the rewrite: ${lost.join(", ")}`);
-  const added = missingLiterals(prompt, `${redactedDraft}\n${redactedAgents ?? ""}`)
+  const added = missingLiterals(stripLabels(prompt), `${stripLabels(redactedDraft)}\n${stripLabels(redactedAgents ?? "")}`)
     .filter((text) => !isProse(text));
   if (added.length) warnings.push(`Added by the rewrite: ${added.join(", ")}`);
   return warnings;
